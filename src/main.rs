@@ -488,13 +488,12 @@ impl App {
 
                 // marca
                 ui.horizontal_centered(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-                    ui.painter().add(t.soft_shadow(0.0).as_shape(r, 21.0));
-                    ui.painter().circle_filled(r.center(), 21.0, Color32::from_rgb(0xFF, 0xFF, 0xF7));
+                    let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    ui.painter().add(t.knob_shadow().as_shape(r, 10.0));
                     if let Some(logo) = &self.logo {
                         ui.painter().image(
                             logo.id(),
-                            r.shrink(5.0),
+                            r,
                             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                             Color32::WHITE,
                         );

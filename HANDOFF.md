@@ -77,8 +77,9 @@ Base: `Documents\Proyectos Web\niocat Components\HANDOFF.md` secciones 2 (estilo
 - Monocromo cerámica: arena `#E7E7DD` (fondo), `#FFFFF7` (tarjetas), tinta `#1D1D1B`; oscuro `#121211`/`#1D1D1B`/`#F3F3EA`.
   Sin colores de acento en la interfaz (la paleta del pincel sí tiene color: es contenido).
 - Lo seleccionado va invertido (tinta de fondo, texto claro). Todo muy redondeado, sombras suaves.
-- Fuente Geist (`assets/fonts`, licencia OFL incluida). Logo del gato en `assets/logo.png` / `icon-192.png`
-  (también es el icono de la ventana). Etiquetas en minúscula normal, nunca MAYÚSCULAS espaciadas.
+- Fuente Geist (`assets/fonts`, licencia OFL incluida). **Logo = pincel con destellos** que dio Evan el 7 dic
+  (`assets/logo-original.png`), recortado a cuadrado redondeado en `assets/logo.png` (cabecera), `icon-192.png`
+  (ventana) y `app.ico` (icono del .exe, incrustado con `build.rs` + `winresource`). Ya no se usa el gato. Etiquetas en minúscula normal, nunca MAYÚSCULAS espaciadas.
 - El papel del lienzo es **BLANCO siempre** (Evan pidió quitar el fondo de cuadros); "Exportar sin fondo"
   decide la transparencia al exportar.
 - Claro/oscuro con interruptor sol→luna; el cambio de tema se anima (.45 s).

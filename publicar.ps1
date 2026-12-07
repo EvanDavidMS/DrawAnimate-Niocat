@@ -28,5 +28,5 @@ git push
 git push origin "v$Version"
 
 Write-Host ""
-Write-Host "Listo. GitHub está compilando v$Version:" -ForegroundColor Green
+Write-Host "Listo. GitHub está compilando v${Version}:" -ForegroundColor Green
 Write-Host "https://github.com/EvanDavidMS/DrawAnimate-Niocat/actions"
