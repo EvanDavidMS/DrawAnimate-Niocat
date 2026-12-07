@@ -6,7 +6,8 @@
 //! Conexión: solo a api.github.com y github.com. Se puede apagar con la variable de
 //! entorno DRAWANIMATE_NO_UPDATE=1.
 
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -28,8 +29,13 @@ pub enum State {
 
 pub type Shared = Arc<Mutex<State>>;
 
+/// Ruta del .exe tomada al abrir, ANTES de reemplazarlo: en Windows `self_replace` renombra el
+/// ejecutable en uso, y `current_exe()` después apunta al archivo viejo renombrado.
+static EXE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 pub fn start(ctx: egui::Context) -> Shared {
     let state = Arc::new(Mutex::new(State::Idle));
+    EXE_PATH.get_or_init(|| std::env::current_exe().ok());
     if cfg!(debug_assertions) || std::env::var_os("DRAWANIMATE_NO_UPDATE").is_some() {
         return state;
     }
@@ -113,7 +119,8 @@ fn run(state: &Shared, ctx: &egui::Context) -> Result<(), String> {
 
 /// Abre la versión nueva (el .exe ya fue reemplazado).
 pub fn restart() {
-    if let Ok(exe) = std::env::current_exe() {
+    let exe = EXE_PATH.get().cloned().flatten().or_else(|| std::env::current_exe().ok());
+    if let Some(exe) = exe {
         let _ = std::process::Command::new(exe).spawn();
     }
 }

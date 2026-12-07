@@ -1,7 +1,7 @@
 # DrawAnimate-Niocat — HANDOFF
 
 > **Lee esto completo antes de tocar el código.** Última actualización: 2026-12-07.
-> Versión publicada: **v0.1.0** · repo **público** <https://github.com/EvanDavidMS/DrawAnimate-Niocat>
+> Versión publicada: **v0.1.2** · repo **público** <https://github.com/EvanDavidMS/DrawAnimate-Niocat>
 > · descarga: <https://github.com/EvanDavidMS/DrawAnimate-Niocat/releases/latest>
 
 App de escritorio (Windows) en Rust para dibujar con **trazos que tiemblan** ("boiling lines",
@@ -29,7 +29,11 @@ secreto sea la pareja de la pública, firma el `.exe` y publica el Release con `
 `CARGO_PKG_VERSION`, descarga el `.exe` y su `.sig`, **verifica la firma ed25519** con `PUBKEY_B64`,
 reemplaza el ejecutable con `self_replace` y muestra un aviso arriba (baja con rebote): "Descargando la
 versión…" → "La versión X está lista" + botón **Reiniciar**. Si algo falla, no muestra nada (`State::Failed`).
-Se apaga con `DRAWANIMATE_NO_UPDATE=1`. El repo DEBE seguir público (si no, la app no puede descargar).
+Se apaga con `DRAWANIMATE_NO_UPDATE=1`.
+**Probado de punta a punta el 7 dic** (copia v0.1.0 → se actualizó sola a v0.1.1 y reinició con el logo nuevo).
+Ojo (bug arreglado en v0.1.2): en Windows `self_replace` renombra el .exe en uso y después `current_exe()` apunta al
+archivo VIEJO renombrado; por eso la ruta se guarda al abrir (`EXE_PATH`) y **Reiniciar** abre esa. Las v0.1.0/0.1.1
+tienen el bug (al reiniciar abren la versión vieja); cerrando y abriendo a mano ya corre la nueva. El repo DEBE seguir público (si no, la app no puede descargar).
 
 **Llaves de firma (importante):**
 - Privada: `C:\Users\PC\.drawanimate\firma-actualizaciones.key` (32 bytes en base64). **Nunca** va al repo
