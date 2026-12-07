@@ -1,0 +1,49 @@
+name: Release
+
+# Se ejecuta al subir una etiqueta vX.Y.Z (lo hace publicar.ps1).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: La versión de Cargo.toml coincide con la etiqueta
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Cargo.toml dice v$v pero la etiqueta es ${{ github.ref_name }}" }
+
+      - name: Pruebas
+        run: cargo test --release --bin DrawAnimate-Niocat
+
+      - name: Compilar
+        run: cargo build --release
+
+      - name: Firmar la actualización
+        shell: pwsh
+        env:
+          DRAWANIMATE_SIGNING_KEY: ${{ secrets.DRAWANIMATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:DRAWANIMATE_SIGNING_KEY) { throw "Falta el secreto DRAWANIMATE_SIGNING_KEY" }
+          # la llave del secreto debe ser la pareja de la pública que lleva la app
+          $pub = (./target/release/firmar.exe --pub).Trim()
+          if (-not (Select-String -Path src/updater.rs -SimpleMatch $pub -Quiet)) { throw "La llave del secreto no coincide con PUBKEY_B64" }
+          Copy-Item target/release/DrawAnimate-Niocat.exe DrawAnimate-Niocat.exe
+          ./target/release/firmar.exe DrawAnimate-Niocat.exe
+
+      - name: Publicar el Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" DrawAnimate-Niocat.exe DrawAnimate-Niocat.exe.sig `
+            --title "DrawAnimate ${{ github.ref_name }}" --generate-notes

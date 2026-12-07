@@ -1,0 +1,185 @@
+//! Iconos vectoriales de línea (cuadrícula de 24), pintados a mano: no dependen de la fuente.
+
+use egui::{Color32, Painter, Pos2, Shape, Stroke, vec2};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    Pencil,
+    Eraser,
+    Move,
+    Undo,
+    Redo,
+    Play,
+    Pause,
+    Eye,
+    EyeOff,
+    Trash,
+    Plus,
+    Minus,
+    Download,
+    Sun,
+    Moon,
+    Up,
+    Fit,
+    FileNew,
+    Folder,
+    Save,
+    Image,
+}
+
+fn arc(cx: f32, cy: f32, r: f32, a0: f32, a1: f32, n: usize) -> Vec<(f32, f32)> {
+    (0..=n)
+        .map(|i| {
+            let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+pub fn icon(p: &Painter, ic: Icon, c: Pos2, size: f32, col: Color32) {
+    if col.a() == 0 {
+        return;
+    }
+    let s = size / 24.0;
+    let pt = |x: f32, y: f32| c + vec2((x - 12.0) * s, (y - 12.0) * s);
+    let w = (1.8 * s).max(1.15);
+    let st = Stroke::new(w, col);
+    let to_pts = |pts: &[(f32, f32)]| -> Vec<Pos2> { pts.iter().map(|&(x, y)| pt(x, y)).collect() };
+    let joints = |v: &[Pos2]| {
+        for q in v {
+            p.circle_filled(*q, w * 0.5, col);
+        }
+    };
+    let line = |pts: &[(f32, f32)]| {
+        let v = to_pts(pts);
+        p.add(Shape::line(v.clone(), st));
+        joints(&v);
+    };
+    let closed = |pts: &[(f32, f32)]| {
+        let v = to_pts(pts);
+        p.add(Shape::closed_line(v.clone(), st));
+        joints(&v);
+    };
+    let fill = |pts: &[(f32, f32)]| {
+        p.add(Shape::convex_polygon(to_pts(pts), col, Stroke::new(w * 0.8, col)));
+    };
+
+    match ic {
+        Icon::Pencil => {
+            closed(&[(15.0, 5.0), (19.0, 9.0), (8.5, 19.5), (4.0, 20.0), (4.5, 15.5)]);
+            line(&[(13.0, 7.0), (17.0, 11.0)]);
+        }
+        Icon::Eraser => {
+            fill(&[(8.0, 20.0), (3.8, 15.8), (7.6, 12.0), (14.0, 18.4), (12.4, 20.0)]);
+            closed(&[(8.0, 20.0), (3.8, 15.8), (13.2, 6.4), (19.6, 12.8), (12.4, 20.0)]);
+            line(&[(12.4, 20.0), (20.0, 20.0)]);
+        }
+        Icon::Move => {
+            line(&[(12.0, 3.0), (12.0, 21.0)]);
+            line(&[(3.0, 12.0), (21.0, 12.0)]);
+            line(&[(9.0, 6.0), (12.0, 3.0), (15.0, 6.0)]);
+            line(&[(9.0, 18.0), (12.0, 21.0), (15.0, 18.0)]);
+            line(&[(6.0, 9.0), (3.0, 12.0), (6.0, 15.0)]);
+            line(&[(18.0, 9.0), (21.0, 12.0), (18.0, 15.0)]);
+        }
+        Icon::Undo | Icon::Redo => {
+            let flip = |v: Vec<(f32, f32)>| -> Vec<(f32, f32)> {
+                if ic == Icon::Redo {
+                    v.into_iter().map(|(x, y)| (24.0 - x, y)).collect()
+                } else {
+                    v
+                }
+            };
+            line(&flip(vec![(9.0, 14.0), (4.0, 9.0), (9.0, 4.0)]));
+            let mut path = vec![(4.0, 9.0)];
+            path.extend(arc(14.5, 14.5, 5.5, -90.0, 90.0, 14));
+            path.push((11.0, 20.0));
+            line(&flip(path));
+        }
+        Icon::Play => fill(&[(8.0, 5.0), (19.0, 12.0), (8.0, 19.0)]),
+        Icon::Pause => {
+            for x in [7.0, 14.0] {
+                let r = egui::Rect::from_min_max(pt(x, 5.0), pt(x + 3.0, 19.0));
+                p.rect_filled(r, 1.5 * s, col);
+            }
+        }
+        Icon::Eye | Icon::EyeOff => {
+            let n = 18;
+            let mut v = Vec::new();
+            for i in 0..=n {
+                let t = i as f32 / n as f32;
+                v.push((2.0 + 20.0 * t, 12.0 - 7.0 * (std::f32::consts::PI * t).sin()));
+            }
+            for i in (1..n).rev() {
+                let t = i as f32 / n as f32;
+                v.push((2.0 + 20.0 * t, 12.0 + 7.0 * (std::f32::consts::PI * t).sin()));
+            }
+            let pts = to_pts(&v);
+            p.add(Shape::closed_line(pts, st));
+            p.circle_stroke(pt(12.0, 12.0), 3.0 * s, st);
+            if ic == Icon::EyeOff {
+                line(&[(3.0, 3.0), (21.0, 21.0)]);
+            }
+        }
+        Icon::Trash => {
+            line(&[(3.5, 6.0), (20.5, 6.0)]);
+            line(&[(8.5, 6.0), (8.5, 3.8), (15.5, 3.8), (15.5, 6.0)]);
+            closed(&[(5.5, 6.0), (18.5, 6.0), (17.5, 20.5), (6.5, 20.5)]);
+            line(&[(10.0, 10.5), (10.0, 16.0)]);
+            line(&[(14.0, 10.5), (14.0, 16.0)]);
+        }
+        Icon::Plus => {
+            line(&[(12.0, 5.0), (12.0, 19.0)]);
+            line(&[(5.0, 12.0), (19.0, 12.0)]);
+        }
+        Icon::Minus => line(&[(5.0, 12.0), (19.0, 12.0)]),
+        Icon::Download => {
+            line(&[(12.0, 3.5), (12.0, 15.0)]);
+            line(&[(7.0, 10.0), (12.0, 15.0), (17.0, 10.0)]);
+            line(&[(4.0, 15.0), (4.0, 20.0), (20.0, 20.0), (20.0, 15.0)]);
+        }
+        Icon::Sun => {
+            p.circle_stroke(pt(12.0, 12.0), 4.0 * s, st);
+            for k in 0..8 {
+                let a = (k as f32 * 45.0).to_radians();
+                let (cs, sn) = (a.cos(), a.sin());
+                line(&[(12.0 + 7.5 * cs, 12.0 + 7.5 * sn), (12.0 + 9.8 * cs, 12.0 + 9.8 * sn)]);
+            }
+        }
+        Icon::Moon => {
+            let mut v = arc(12.0, 12.0, 8.5, 8.9, 261.1, 24);
+            v.extend(arc(16.5, 7.5, 7.0, 213.9, 56.1, 18));
+            closed(&v);
+        }
+        Icon::Up => {
+            line(&[(12.0, 19.0), (12.0, 5.0)]);
+            line(&[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]);
+        }
+        Icon::Fit => {
+            line(&[(4.0, 9.0), (4.0, 4.0), (9.0, 4.0)]);
+            line(&[(15.0, 4.0), (20.0, 4.0), (20.0, 9.0)]);
+            line(&[(20.0, 15.0), (20.0, 20.0), (15.0, 20.0)]);
+            line(&[(9.0, 20.0), (4.0, 20.0), (4.0, 15.0)]);
+        }
+        Icon::FileNew => {
+            closed(&[(6.0, 3.0), (14.0, 3.0), (19.0, 8.0), (19.0, 21.0), (6.0, 21.0)]);
+            line(&[(14.0, 3.0), (14.0, 8.0), (19.0, 8.0)]);
+            line(&[(12.5, 11.5), (12.5, 17.5)]);
+            line(&[(9.5, 14.5), (15.5, 14.5)]);
+        }
+        Icon::Folder => {
+            closed(&[(3.0, 6.0), (9.0, 6.0), (11.0, 8.5), (21.0, 8.5), (21.0, 19.0), (3.0, 19.0)]);
+        }
+        Icon::Save => {
+            closed(&[(4.0, 4.0), (17.0, 4.0), (20.0, 7.0), (20.0, 20.0), (4.0, 20.0)]);
+            line(&[(8.0, 4.0), (8.0, 9.0), (15.0, 9.0), (15.0, 4.0)]);
+            closed(&[(8.0, 20.0), (8.0, 14.0), (16.0, 14.0), (16.0, 20.0)]);
+        }
+        Icon::Image => {
+            let r = egui::Rect::from_min_max(pt(3.0, 4.0), pt(21.0, 20.0));
+            p.rect_stroke(r, 3.0 * s, st, egui::StrokeKind::Middle);
+            p.circle_stroke(pt(8.5, 9.5), 1.8 * s, st);
+            line(&[(21.0, 15.5), (16.0, 10.5), (5.0, 20.0)]);
+        }
+    }
+}
