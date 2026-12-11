@@ -2,6 +2,7 @@
 //! en un hilo aparte (la interfaz nunca se congela) y llegan por un canal.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Lado máximo: las imágenes más grandes se reducen (sobra para calcar y ahorra memoria).
@@ -13,6 +14,8 @@ pub struct Decoded {
     pub name: String,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
+    /// archivo original (se guarda dentro del proyecto .dan)
+    pub bytes: Arc<Vec<u8>>,
 }
 
 pub enum Msg {
@@ -88,8 +91,8 @@ fn dirs_downloads() -> PathBuf {
 fn decode_all(files: Vec<PathBuf>, tx: &Sender<Msg>, ctx: &egui::Context) {
     for path in files {
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let msg = match decode(&path) {
-            Ok((size, rgba)) => Msg::Image(Decoded { name, size, rgba }),
+        let msg = match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| decode_bytes(name.clone(), b)) {
+            Ok(d) => Msg::Image(d),
             Err(e) => Msg::Failed(format!("{name}: {e}")),
         };
         let _ = tx.send(msg);
@@ -97,20 +100,20 @@ fn decode_all(files: Vec<PathBuf>, tx: &Sender<Msg>, ctx: &egui::Context) {
     }
 }
 
-fn decode(path: &std::path::Path) -> Result<([usize; 2], Vec<u8>), String> {
-    let img = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
+pub fn decode_bytes(name: String, bytes: Vec<u8>) -> Result<Decoded, String> {
+    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
     let img = if img.width().max(img.height()) > MAX_SIDE {
         img.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle)
     } else {
         img
     };
     let rgba = img.to_rgba8();
-    Ok(([rgba.width() as usize, rgba.height() as usize], rgba.into_raw()))
+    Ok(Decoded {
+        name,
+        size: [rgba.width() as usize, rgba.height() as usize],
+        rgba: rgba.into_raw(),
+        bytes: Arc::new(bytes),
+    })
 }
 
 /// Rectángulo (en coordenadas del documento) donde cabe la imagen entera, centrada.

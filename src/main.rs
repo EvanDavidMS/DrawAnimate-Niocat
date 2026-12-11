@@ -3,6 +3,7 @@
 mod anim;
 mod export;
 mod icons;
+mod project;
 mod reference;
 mod theme;
 mod updater;
@@ -40,6 +41,8 @@ const PALETTE: [Color32; 16] = [
     Color32::from_rgb(0xF6, 0xC9, 0xB0),
     Color32::from_rgb(0x8E, 0x5E, 0x3C),
 ];
+
+const DISCARD: &str = "¿Descartar cambios?";
 
 const INK_FIXED: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1B);
 
@@ -114,6 +117,8 @@ struct RefImage {
     uid: u64,
     name: String,
     tex: egui::TextureHandle,
+    /// archivo original, para guardarlo dentro del proyecto
+    bytes: Arc<Vec<u8>>,
     size: Vec2,
     born: f64,
     dying: Option<f64>,
@@ -177,6 +182,17 @@ struct App {
     export_progress: (usize, usize),
     export_done: Option<std::path::PathBuf>,
     export_msg: Option<(String, f64)>,
+    io: project::Io,
+    /// qué botón empezó la operación de archivo ("abrir" / "guardar")
+    io_kind: &'static str,
+    file_path: Option<std::path::PathBuf>,
+    saved_sig: u64,
+    title: String,
+    /// aviso de cambios sin guardar al cerrar (cuándo apareció)
+    closing: Option<f64>,
+    close_after_save: bool,
+    allow_close: bool,
+    toast: Option<(String, f64)>,
     logo: Option<egui::TextureHandle>,
     start: Option<f64>,
     tray_w: f32,
@@ -198,10 +214,15 @@ impl App {
         // imágenes pasadas al .exe (p. ej. soltadas sobre su icono) → referencia
         let mut ref_loader = reference::Loader::new();
         let args: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
-        ref_loader.load_paths(&cc.egui_ctx, args);
+        let (dans, imgs): (Vec<_>, Vec<_>) = args.into_iter().partition(|p| project::is_project(p));
+        ref_loader.load_paths(&cc.egui_ctx, imgs);
+        let mut io = project::Io::new();
+        if let Some(p) = dans.into_iter().next() {
+            io.open(&cc.egui_ctx, Some(p));
+        }
         let mut ojos = Layer::new(2, "Ojos", -10.0);
         ojos.wiggle_amount = 1.5;
-        Self {
+        let mut app = Self {
             layers: vec![Layer::new(1, "Cuerpo", -10.0), ojos, Layer::new(3, "Boca", -10.0)],
             active: 0,
             next_uid: 4,
@@ -243,11 +264,253 @@ impl App {
             export_progress: (0, 0),
             export_done: None,
             export_msg: None,
+            io,
+            io_kind: "abrir",
+            file_path: None,
+            saved_sig: 0,
+            title: String::new(),
+            closing: None,
+            close_after_save: false,
+            allow_close: false,
+            toast: None,
             logo,
             start: None,
             tray_w: 470.0,
             update: updater::start(cc.egui_ctx.clone()),
             update_shown: None,
+        };
+        app.saved_sig = app.signature();
+        app
+    }
+
+    // ------------------------------------------------------------ proyecto
+
+    /// Huella barata de todo lo que se guarda: si cambia, hay cambios sin guardar.
+    fn signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for l in self.layers.iter().filter(|l| l.dying.is_none()) {
+            l.name.hash(&mut h);
+            l.visible.hash(&mut h);
+            for v in [l.opacity, l.wiggle_amount, l.wiggle_fps, l.wiggle_variants] {
+                v.to_bits().hash(&mut h);
+            }
+            l.strokes.len().hash(&mut h);
+            for st in &l.strokes {
+                st.seed.hash(&mut h);
+                st.points.len().hash(&mut h);
+                st.color.to_array().hash(&mut h);
+            }
+        }
+        for r in self.refs.iter().filter(|r| r.dying.is_none()) {
+            r.uid.hash(&mut h);
+        }
+        self.ref_visible.hash(&mut h);
+        for v in [self.ref_opacity, self.ref_scale, self.ref_offset.x, self.ref_offset.y] {
+            v.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn dirty(&self) -> bool {
+        self.signature() != self.saved_sig
+    }
+
+    fn to_file(&self) -> project::ProjectFile {
+        let live: Vec<&Layer> = self.layers.iter().filter(|l| l.dying.is_none()).collect();
+        let active = live.iter().position(|l| l.uid == self.layers[self.active].uid).unwrap_or(0);
+        let layers = live
+            .iter()
+            .map(|l| project::LayerFile {
+                name: l.name.clone(),
+                visible: l.visible,
+                opacity: l.opacity,
+                wiggle_amount: l.wiggle_amount,
+                wiggle_fps: l.wiggle_fps,
+                wiggle_variants: l.wiggle_variants,
+                strokes: l
+                    .strokes
+                    .iter()
+                    .map(|st| project::StrokeFile {
+                        color: st.color.to_array(),
+                        width: st.width,
+                        seed: st.seed,
+                        points: st.points.iter().flat_map(|p| [p.x, p.y]).collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let live_refs: Vec<&RefImage> = self.refs.iter().filter(|r| r.dying.is_none()).collect();
+        let current = self.refs.get(self.ref_current).and_then(|c| live_refs.iter().position(|r| r.uid == c.uid)).unwrap_or(0);
+        let refs: Vec<(String, &[u8])> = live_refs.iter().map(|r| (r.name.clone(), r.bytes.as_slice())).collect();
+        project::ProjectFile::new(
+            active,
+            layers,
+            project::RefSettings {
+                visible: self.ref_visible,
+                opacity: self.ref_opacity,
+                scale: self.ref_scale,
+                offset: [self.ref_offset.x, self.ref_offset.y],
+                current,
+            },
+            &refs,
+            project::ExportPrefs {
+                format: export::Format::ALL.iter().position(|f| *f == self.export_format).unwrap_or(1),
+                scale: self.export_scale,
+                transparent: self.export_transparent,
+                crop: self.export_crop,
+            },
+        )
+    }
+
+    fn save(&mut self, ctx: &egui::Context, save_as: bool) {
+        if self.io.busy {
+            return;
+        }
+        self.io_kind = "guardar";
+        let path = if save_as { None } else { self.file_path.clone() };
+        self.io.save(ctx, self.to_file(), path, self.signature());
+    }
+
+    /// Abrir: si hay cambios sin guardar, el botón pide confirmar con un segundo clic.
+    fn open(&mut self, ctx: &egui::Context, now: f64) {
+        if self.io.busy {
+            return;
+        }
+        if self.dirty() && self.label_for("abrir", "", now) != DISCARD {
+            self.mark_for("abrir", DISCARD, now, 3.0);
+            return;
+        }
+        self.soon.retain(|(k, _, _)| *k != "abrir");
+        self.io_kind = "abrir";
+        self.io.open(ctx, None);
+    }
+
+    /// Cambia el dibujo por el del proyecto: las capas viejas se pliegan y las nuevas se despliegan.
+    fn apply_loaded(&mut self, ctx: &egui::Context, loaded: project::Loaded, path: std::path::PathBuf, now: f64) {
+        let f = loaded.file;
+        for l in &mut self.layers {
+            l.dying.get_or_insert(now);
+        }
+        let base = self.layers.len();
+        for lf in &f.layers {
+            let uid = self.next_uid;
+            self.next_uid += 1;
+            let mut l = Layer::new(uid, &lf.name, now);
+            l.visible = lf.visible;
+            l.opacity = lf.opacity.clamp(0.0, 1.0);
+            l.wiggle_amount = lf.wiggle_amount.clamp(0.0, 8.0);
+            l.wiggle_fps = lf.wiggle_fps.clamp(2.0, 24.0);
+            l.wiggle_variants = lf.wiggle_variants.clamp(2.0, 6.0);
+            l.strokes = lf
+                .strokes
+                .iter()
+                .filter(|st| st.points.len() >= 2)
+                .map(|st| StrokeData {
+                    points: st.points.chunks_exact(2).map(|c| pos2(c[0], c[1])).collect(),
+                    color: Color32::from_rgba_premultiplied(st.color[0], st.color[1], st.color[2], st.color[3]),
+                    width: st.width,
+                    seed: st.seed,
+                })
+                .collect();
+            self.next_seed = self.next_seed.max(l.strokes.len() as u32 + 1);
+            self.layers.push(l);
+        }
+        self.active = base + f.active.min(f.layers.len() - 1);
+        self.next_seed = self.next_seed.wrapping_add(hash(now.to_bits() as u32));
+
+        for r in &mut self.refs {
+            r.dying.get_or_insert(now);
+        }
+        let rbase = self.refs.len();
+        for d in loaded.refs {
+            let uid = self.next_uid;
+            self.next_uid += 1;
+            let ci = egui::ColorImage::from_rgba_unmultiplied(d.size, &d.rgba);
+            let tex = ctx.load_texture(format!("ref-{uid}"), ci, egui::TextureOptions::LINEAR);
+            self.refs.push(RefImage {
+                uid,
+                name: d.name,
+                tex,
+                bytes: d.bytes,
+                size: vec2(d.size[0] as f32, d.size[1] as f32),
+                born: now,
+                dying: None,
+            });
+        }
+        let nref = self.refs.len() - rbase;
+        if nref > 0 {
+            self.ref_current = rbase + f.reference.current.min(nref - 1);
+        }
+        self.ref_visible = f.reference.visible;
+        self.ref_opacity = f.reference.opacity.clamp(0.05, 1.0);
+        self.ref_scale = f.reference.scale.clamp(0.2, 3.0);
+        self.ref_offset = vec2(f.reference.offset[0], f.reference.offset[1]);
+        self.ref_moving = false;
+
+        self.export_format = export::Format::ALL.get(f.export.format).copied().unwrap_or(export::Format::Sheet);
+        self.export_scale = f.export.scale.min(2);
+        self.export_transparent = f.export.transparent;
+        self.export_crop = f.export.crop;
+
+        self.current = None;
+        self.erasing.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.renaming = None;
+        self.file_path = Some(path);
+        self.saved_sig = self.signature();
+    }
+
+    fn poll_project(&mut self, ctx: &egui::Context, now: f64) {
+        while let Ok(m) = self.io.rx.try_recv() {
+            self.io.busy = false;
+            match m {
+                project::Msg::Cancelled => self.close_after_save = false,
+                project::Msg::Saved { path, sig } => {
+                    self.file_path = Some(path);
+                    self.saved_sig = sig;
+                    self.mark("guardar", "Guardado", now);
+                    if self.close_after_save {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                project::Msg::Opened { path, loaded } => {
+                    self.apply_loaded(ctx, *loaded, path, now);
+                    self.mark("abrir", "Abierto", now);
+                }
+                project::Msg::Failed(e) => {
+                    self.close_after_save = false;
+                    let what = if self.io_kind == "guardar" { "guardar" } else { "abrir" };
+                    self.mark(self.io_kind, "No se pudo", now);
+                    self.toast = Some((format!("No se pudo {what}: {e}"), now));
+                }
+            }
+        }
+    }
+
+    /// Título de la ventana: nombre del proyecto y un punto si hay cambios sin guardar.
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let name = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Sin título".to_owned());
+        let dot = if self.dirty() { " •" } else { "" };
+        let title = format!("{name}{dot} · DrawAnimate");
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    /// Al cerrar con cambios sin guardar: cancela el cierre y pregunta en un aviso.
+    fn guard_close(&mut self, ctx: &egui::Context, now: f64) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing.get_or_insert(now);
         }
     }
 
@@ -255,15 +518,14 @@ impl App {
         self.layers.iter().filter(|l| l.dying.is_none()).count()
     }
 
-    /// Confirmación en el mismo botón: el texto cruza a "Muy pronto" un momento.
-    fn mark_soon(&mut self, key: &'static str, now: f64) {
-        self.mark(key, "Muy pronto", now);
-    }
-
     /// El botón `key` muestra `text` un momento y luego vuelve a su texto normal.
     fn mark(&mut self, key: &'static str, text: &'static str, now: f64) {
+        self.mark_for(key, text, now, 1.6);
+    }
+
+    fn mark_for(&mut self, key: &'static str, text: &'static str, now: f64, secs: f64) {
         self.soon.retain(|(k, _, _)| *k != key);
-        self.soon.push((key, text, now + 1.6));
+        self.soon.push((key, text, now + secs));
     }
 
     fn label_for(&self, key: &'static str, normal: &'static str, now: f64) -> &'static str {
@@ -297,6 +559,7 @@ impl App {
                         uid,
                         name: d.name,
                         tex,
+                        bytes: d.bytes,
                         size: vec2(d.size[0] as f32, d.size[1] as f32),
                         born: now,
                         dying: None,
@@ -401,6 +664,7 @@ impl App {
         for l in &mut self.layers {
             l.strokes.clear();
         }
+        self.file_path = None;
         self.undo.push(Action::Cleared { strokes: snapshot });
         self.redo.clear();
     }
@@ -503,8 +767,18 @@ impl eframe::App for App {
         }
 
         // atajos (no mientras se escribe un nombre)
+        let mut file_cmd = None;
         if !ctx.egui_wants_keyboard_input() {
             ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S) {
+                    file_cmd = Some(2);
+                }
+                if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
+                    file_cmd = Some(1);
+                }
+                if i.consume_key(egui::Modifiers::COMMAND, egui::Key::O) {
+                    file_cmd = Some(0);
+                }
                 if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
                     self.do_undo();
                 }
@@ -526,7 +800,16 @@ impl eframe::App for App {
         // entrada escalonada: primero llega el contenedor, después el resto
         let intro = |delay: f32| since(&ctx, start, delay, 0.7, Curve::Content);
 
+        match file_cmd {
+            Some(0) => self.open(&ctx, now),
+            Some(1) => self.save(&ctx, false),
+            Some(2) => self.save(&ctx, true),
+            _ => {}
+        }
         self.poll_refs(&ctx, now);
+        self.poll_project(&ctx, now);
+        self.guard_close(&ctx, now);
+        self.sync_title(&ctx);
 
         self.top_bar(ui, &t, now, intro(0.0));
         self.tool_dock(ui, &t, intro(0.08));
@@ -536,6 +819,8 @@ impl eframe::App for App {
         self.poll_export(now);
         self.export_popover(&ctx, &t, now);
         self.update_notice(&ctx, &t, now);
+        self.close_notice(&ctx, &t, now);
+        self.toast_notice(&ctx, &t, now);
 
         // capas que terminaron de irse
         let mut i = 0;
@@ -594,6 +879,78 @@ impl App {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
+                });
+            });
+    }
+}
+
+impl App {
+    /// "Tienes cambios sin guardar": baja con rebote cuando se intenta cerrar.
+    fn close_notice(&mut self, ctx: &egui::Context, t: &Tok, now: f64) {
+        let open = self.closing.is_some();
+        let k = anim_bool(ctx, Id::unique("close-n"), open, (0.6, Curve::Panel), (0.25, Curve::EaseIn));
+        if k <= 0.005 {
+            return;
+        }
+        let screen = ctx.content_rect();
+        // velo suave detrás
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::unique("close-veil")))
+            .rect_filled(screen, 0.0, Color32::BLACK.gamma_multiply(0.18 * k.clamp(0.0, 1.0)));
+        egui::Area::new(Id::unique("close-notice"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(pos2(screen.center().x, 96.0 - 30.0 * (1.0 - k)))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(k.clamp(0.0, 1.0));
+                tray_frame(t, 28, egui::Margin { left: 20, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let busy = self.io.busy && self.io_kind == "guardar";
+                        let text = if busy { "Guardando…" } else { "Tienes cambios sin guardar" };
+                        let (r, _) = ui.allocate_exact_size(vec2(210.0, 40.0), Sense::hover());
+                        paint_swap(ui, ui.painter(), Id::unique("close-t"), text, r.left_center(), Align2::LEFT_CENTER, medium(13.5), t.ink);
+                        if pill(ui, t, Id::unique("close-cancel"), None, "Seguir", Kind::Ghost, open && !busy).clicked() {
+                            self.closing = None;
+                        }
+                        if pill(ui, t, Id::unique("close-discard"), None, "Salir sin guardar", Kind::Soft, open && !busy).clicked() {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if pill(ui, t, Id::unique("close-save"), Some(Icon::Save), "Guardar y salir", Kind::Primary, open && !busy)
+                            .clicked()
+                        {
+                            self.close_after_save = true;
+                            self.closing = None;
+                            self.save(ctx, false);
+                        }
+                    });
+                });
+            });
+        if open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.closing = None;
+        }
+        let _ = now;
+    }
+
+    /// Aviso corto (errores al abrir/guardar); se va solo.
+    fn toast_notice(&mut self, ctx: &egui::Context, t: &Tok, now: f64) {
+        let Some((text, at)) = self.toast.clone() else { return };
+        let k_in = since(ctx, at, 0.0, 0.6, Curve::Panel);
+        let k_out = since(ctx, at + 4.5, 0.0, 0.3, Curve::EaseIn);
+        if now > at + 4.8 {
+            self.toast = None;
+            return;
+        }
+        let k = k_in * (1.0 - k_out);
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::unique("toast"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(pos2(screen.center().x, 96.0 - 30.0 * (1.0 - k)))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(k.clamp(0.0, 1.0));
+                tray_frame(t, 24, egui::Margin::symmetric(20, 14)).show(ui, |ui| {
+                    ui.label(egui::RichText::new(text).font(medium(13.5)).color(t.ink));
                 });
             });
     }
@@ -697,11 +1054,26 @@ impl App {
                             {
                                 self.clear_all();
                             }
-                            for (key, ic, normal) in [("abrir", Icon::Folder, "Abrir"), ("guardar", Icon::Save, "Guardar")] {
-                                let l = self.label_for(key, normal, now);
-                                if pill(ui, t, Id::unique(("b", key)), Some(ic), l, Kind::Ghost, true).clicked() {
-                                    self.mark_soon(key, now);
-                                }
+                            let busy_open = self.io.busy && self.io_kind == "abrir";
+                            let l = if busy_open { "Abriendo…" } else { self.label_for("abrir", "Abrir", now) };
+                            if pill(ui, t, Id::unique(("b", "abrir")), Some(Icon::Folder), l, Kind::Ghost, true)
+                                .on_hover_text("Abrir un proyecto .dan · Ctrl+O")
+                                .clicked()
+                            {
+                                self.open(ui.ctx(), now);
+                            }
+                            let busy_save = self.io.busy && self.io_kind == "guardar";
+                            let l = if busy_save { "Guardando…" } else { self.label_for("guardar", "Guardar", now) };
+                            let tip = match &self.file_path {
+                                Some(p) => format!("Guardar en {} · Ctrl+S\nGuardar como… · Ctrl+Shift+S", p.display()),
+                                None => "Guardar el proyecto (.dan) · Ctrl+S".to_owned(),
+                            };
+                            let r = pill(ui, t, Id::unique(("b", "guardar")), Some(Icon::Save), l, Kind::Ghost, true).on_hover_text(tip);
+                            if r.clicked() {
+                                self.save(ui.ctx(), false);
+                            }
+                            if r.secondary_clicked() {
+                                self.save(ui.ctx(), true);
                             }
                             let l = match self.ref_loader.pending {
                                 0 => self.label_for("ref", "Referencia", now),
@@ -1622,6 +1994,8 @@ impl App {
                 if (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary)) || middle {
                     self.view_anim = None;
                     self.pan += resp.drag_delta();
+                } else if self.closing.is_some() {
+                    // con el aviso de cerrar abierto no se dibuja
                 } else if moving_ref {
                     if resp.dragged_by(egui::PointerButton::Primary) {
                         self.ref_offset += resp.drag_delta() / self.zoom;

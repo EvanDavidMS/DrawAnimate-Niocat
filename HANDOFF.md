@@ -63,7 +63,15 @@ Ya funciona: pincel, borrador por trazo, mover (H o botón central), zoom con ru
 opacidad), temblor por capa, play/pausa (Espacio), Nuevo (borra todo, se puede deshacer), tema
 claro/oscuro, interruptor "Exportar sin fondo" (aún solo guarda la preferencia), actualizador.
 Atajos: B pincel, E borrador, H mover, Espacio play/pausa.
-Sin hacer aún (el botón cruza a "Muy pronto"): **Abrir, Guardar**.
+**Guardar/Abrir (hecho 11 dic, sin publicar aún)** — `src/project.rs`: proyecto `.dan` = JSON (serde) con
+`app`/`version` (1), capas (trazos con puntos planos x,y…), ajustes de temblor, preferencias de exportación y las
+**referencias incrustadas** (bytes originales en base64; `RefImage.bytes`). Escritura atómica (`.dan.tmp` → rename).
+Hilo aparte con diálogo `rfd` (abre en `Downloads\Personaje`). Atajos Ctrl+S, Ctrl+Shift+S (guardar como; también
+clic derecho en Guardar), Ctrl+O. Abrir con cambios sin guardar → el botón pide "¿Descartar cambios?" (2º clic).
+Cambios sin guardar = `signature()` (huella barata) ≠ `saved_sig`; título de ventana "nombre • · DrawAnimate".
+Al cerrar con cambios: `guard_close` cancela y baja el aviso "Tienes cambios sin guardar" (Seguir / Salir sin
+guardar / Guardar y salir). Un `.dan` pasado como argumento al .exe se abre. Al abrir, las capas viejas se pliegan y
+las nuevas se despliegan; el historial de deshacer se limpia. Nuevo quita la ruta del archivo.
 
 **Exportar (hecho 11 dic, sin publicar aún)** — `src/export.rs` + `export_popover` en `main.rs`: el botón abre un
 panel que baja con rebote (clic fuera / Esc lo cierra). Formatos: **Secuencia** (carpeta, `frame_01.png`…),
@@ -85,7 +93,7 @@ de la sección. Estado NO se guarda aún (entrará en el `.dan` de Guardar/Abrir
 ## Siguiente sesión (acordado con Evan: "las demás cosas las mejoramos en la siguiente sesión")
 1. ~~Referencia~~ (hecha).
 2. ~~Exportar~~ (hecho).
-3. **Guardar/Abrir** proyecto (`.dan` = JSON con serde: capas, trazos, ajustes).
+3. ~~Guardar/Abrir~~ (hecho). Pendiente opcional: asociar `.dan` a la app en Windows (doble clic).
 4. Después: relleno, cuentagotas, deshacer que sobreviva a cambios de capas (hoy borrar/subir capa limpia el
    historial), recordar tema y ventana entre sesiones.
 Cada cambio publicado → `.\publicar.ps1 0.x.y` y las copias instaladas se actualizan solas.
