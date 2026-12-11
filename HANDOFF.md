@@ -98,6 +98,11 @@ de la sección. Estado NO se guarda aún (entrará en el `.dan` de Guardar/Abrir
    historial), recordar tema y ventana entre sesiones.
 Cada cambio publicado → `.\publicar.ps1 0.x.y` y las copias instaladas se actualizan solas.
 
+**Rendimiento (11 dic):** la app NO repinta a 60 fps fijo: al final de `ui()` pide el siguiente repintado justo
+cuando cambia el frame de temblor de alguna capa visible con trazos (≈0,2 % de un núcleo animando, ~0 vacía).
+Los puntos de frames de la barra inferior están quietos (Evan: el que saltaba distraía). Cursor del pincel = solo
+la bolita (`CursorIcon::None`).
+
 ## Diseño — estilo Niocat Components (OBLIGATORIO)
 Base: `Documents\Proyectos Web\niocat Components\HANDOFF.md` secciones 2 (estilo) y 3 (movimiento).
 - Monocromo cerámica: arena `#E7E7DD` (fondo), `#FFFFF7` (tarjetas), tinta `#1D1D1B`; oscuro `#121211`/`#1D1D1B`/`#F3F3EA`.

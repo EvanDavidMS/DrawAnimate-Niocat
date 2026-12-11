@@ -840,8 +840,21 @@ impl eframe::App for App {
         if let Some(next) = self.soon.iter().map(|(_, _, u)| *u).filter(|u| *u > now).reduce(f64::min) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(next - now));
         }
+        // redibujar solo cuando de verdad cambia un frame del temblor (no 60 veces por segundo),
+        // y solo si hay trazos visibles que tiemblen
         if self.playing {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            let next = self
+                .layers
+                .iter()
+                .filter(|l| l.visible && l.dying.is_none() && !l.strokes.is_empty() && l.wiggle_amount > 0.0)
+                .map(|l| {
+                    let f = l.wiggle_fps.max(1.0) as f64;
+                    ((now * f).floor() + 1.0) / f - now
+                })
+                .fold(f64::INFINITY, f64::min);
+            if next.is_finite() {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(next.max(0.002)));
+            }
         }
     }
 }
@@ -2168,10 +2181,11 @@ impl App {
                 } else if let Some(hp) = resp.hover_pos() {
                     match self.tool {
                         Tool::Brush => {
-                            let r = (self.width * self.zoom * 0.5).max(2.0);
-                            painter.circle_stroke(hp, r + 1.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.8)));
-                            painter.circle_stroke(hp, r, Stroke::new(1.0, INK_FIXED.gamma_multiply(0.7)));
-                            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                            // solo la bolita del tamaño del pincel (sin la cruz del sistema)
+                            let r = (self.width * self.zoom * 0.5).max(2.5);
+                            painter.circle_stroke(hp, r + 1.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.85)));
+                            painter.circle_stroke(hp, r, Stroke::new(1.2, INK_FIXED.gamma_multiply(0.75)));
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
                         }
                         Tool::Eraser => {
                             painter.circle_filled(hp, 12.0, INK_FIXED.gamma_multiply(0.06));
@@ -2230,20 +2244,19 @@ impl App {
                 }
                 ui.add_space(6.0);
 
-                // frames: el activo se estira como cápsula
+                // frames: puntos quietos (uno por variante); solo se animan si cambia la cantidad
                 let layer = &self.layers[self.active];
                 let n = layer.variants();
-                let cur = if self.playing { (now * layer.wiggle_fps as f64) as usize % n } else { 0 };
-                let (fr, _) = ui.allocate_exact_size(vec2(6.0 * 14.0 + 16.0, 44.0), Sense::hover());
+                let (fr, _) = ui.allocate_exact_size(vec2(6.0 * 14.0, 44.0), Sense::hover());
+                let play_k = anim_bool(&ctx, Id::unique("fd-play"), self.playing, (0.3, Curve::Ease), (0.3, Curve::Ease));
                 let mut x = fr.left();
                 for i in 0..6 {
                     let present = anim_bool(&ctx, Id::unique(("fd-p", i)), i < n, (0.45, Curve::Bounce), (0.3, Curve::EaseIn));
-                    let on = anim_bool(&ctx, Id::unique(("fd", i)), i == cur && i < n, (0.35, Curve::BounceSoft), (0.3, Curve::Ease));
                     let pr = present.max(0.0);
-                    let w = (8.0 + 14.0 * on) * pr;
+                    let w = 8.0 * pr;
                     if w > 0.3 {
-                        let r = Rect::from_min_size(pos2(x, fr.center().y - 4.0), vec2(w, 8.0));
-                        let c = t.ink_on_tray(0.2).lerp_to_gamma(t.ink, on.clamp(0.0, 1.0));
+                        let r = Rect::from_center_size(pos2(x + w * 0.5, fr.center().y), vec2(w, w));
+                        let c = t.ink_on_tray(0.25).lerp_to_gamma(t.ink.gamma_multiply(0.7), play_k);
                         ui.painter().rect_filled(r, 4.0, c.gamma_multiply(pr.min(1.0)));
                     }
                     x += w + 6.0 * pr;
