@@ -63,11 +63,18 @@ Ya funciona: pincel, borrador por trazo, mover (H o botón central), zoom con ru
 opacidad), temblor por capa, play/pausa (Espacio), Nuevo (borra todo, se puede deshacer), tema
 claro/oscuro, interruptor "Exportar sin fondo" (aún solo guarda la preferencia), actualizador.
 Atajos: B pincel, E borrador, H mover, Espacio play/pausa.
-Sin hacer aún (el botón cruza a "Muy pronto"): **Abrir, Guardar, Referencia, Exportar**.
+Sin hacer aún (el botón cruza a "Muy pronto"): **Abrir, Guardar, Exportar**.
+
+**Referencia (hecha 11 dic, sin publicar aún)** — `src/reference.rs` + `reference_section` en `main.rs`:
+botón "Referencia" (diálogo `rfd`, varias imágenes, abre en `Downloads\Personaje\Mini`), arrastrar imágenes a la
+ventana, o pasarlas como argumentos al .exe. Se decodifican en un hilo (png/jpg/webp/bmp, máx. 2048 px) y llegan
+por canal (`poll_refs`). Se dibujan debajo de los trazos, encajadas en el lienzo; **no se exportan**.
+Panel: miniaturas (clic = cuál se ve, cruce suave; × quita; + añade), ojo, Opacidad (35 %), Tamaño, **Mover**
+(arrastrar la referencia en el lienzo; "Listo" para salir; B/E/H también salen) y Centrar. `grow()` anima la altura
+de la sección. Estado NO se guarda aún (entrará en el `.dan` de Guardar/Abrir).
 
 ## Siguiente sesión (acordado con Evan: "las demás cosas las mejoramos en la siguiente sesión")
-1. **Referencia**: importar imagen (los frames de `Downloads\Personaje\Mini`) como capa de calco
-   semitransparente que no se exporta. Diálogo de archivo: crate `rfd`.
+1. ~~Referencia~~ (hecha).
 2. **Exportar** con fondo transparente (o blanco si el interruptor está apagado): secuencia PNG
    (lo que usa PNGTuber Plus), GIF y APNG. Rasterizar los trazos fuera de pantalla (p. ej. `tiny-skia`),
    un frame por variante. Confirmación en el mismo botón ("Exportar → Exportado").

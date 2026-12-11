@@ -2,6 +2,7 @@
 
 mod anim;
 mod icons;
+mod reference;
 mod theme;
 mod updater;
 mod widgets;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use eframe::egui;
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, UiBuilder, Vec2, pos2, vec2};
 
-use anim::{Curve, anim, anim_bool, since};
+use anim::{Curve, anim, anim_bool, glide, since};
 use icons::{Icon, icon};
 use theme::{PAPER, Tok, medium, regular, semi};
 use widgets::{Kind, paint_swap, pill, pill_sized, round_icon, section, segmented, slider, theme_switch, vdivider};
@@ -107,6 +108,16 @@ enum Tool {
     Hand,
 }
 
+/// Imagen de calco: se ve semitransparente debajo del dibujo y nunca se exporta.
+struct RefImage {
+    uid: u64,
+    name: String,
+    tex: egui::TextureHandle,
+    size: Vec2,
+    born: f64,
+    dying: Option<f64>,
+}
+
 enum Action {
     Added { layer: usize, stroke: StrokeData },
     Erased { layer: usize, strokes: Vec<(usize, StrokeData)> },
@@ -146,7 +157,16 @@ struct App {
     more_colors: bool,
     more_colors_h: f32,
     renaming: Option<u64>,
-    soon: Vec<(&'static str, f64)>,
+    soon: Vec<(&'static str, &'static str, f64)>,
+    refs: Vec<RefImage>,
+    ref_current: usize,
+    ref_visible: bool,
+    ref_opacity: f32,
+    ref_scale: f32,
+    ref_offset: Vec2,
+    ref_moving: bool,
+    ref_loader: reference::Loader,
+    ref_error: Option<(String, f64)>,
     logo: Option<egui::TextureHandle>,
     start: Option<f64>,
     tray_w: f32,
@@ -165,6 +185,10 @@ impl App {
             let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
             cc.egui_ctx.load_texture("logo", ci, egui::TextureOptions::LINEAR)
         });
+        // imágenes pasadas al .exe (p. ej. soltadas sobre su icono) → referencia
+        let mut ref_loader = reference::Loader::new();
+        let args: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+        ref_loader.load_paths(&cc.egui_ctx, args);
         let mut ojos = Layer::new(2, "Ojos", -10.0);
         ojos.wiggle_amount = 1.5;
         Self {
@@ -191,6 +215,15 @@ impl App {
             more_colors_h: 0.0,
             renaming: None,
             soon: Vec::new(),
+            refs: Vec::new(),
+            ref_current: 0,
+            ref_visible: true,
+            ref_opacity: 0.35,
+            ref_scale: 1.0,
+            ref_offset: Vec2::ZERO,
+            ref_moving: false,
+            ref_loader,
+            ref_error: None,
             logo,
             start: None,
             tray_w: 470.0,
@@ -205,15 +238,92 @@ impl App {
 
     /// Confirmación en el mismo botón: el texto cruza a "Muy pronto" un momento.
     fn mark_soon(&mut self, key: &'static str, now: f64) {
-        self.soon.retain(|(k, _)| *k != key);
-        self.soon.push((key, now + 1.6));
+        self.mark(key, "Muy pronto", now);
+    }
+
+    /// El botón `key` muestra `text` un momento y luego vuelve a su texto normal.
+    fn mark(&mut self, key: &'static str, text: &'static str, now: f64) {
+        self.soon.retain(|(k, _, _)| *k != key);
+        self.soon.push((key, text, now + 1.6));
     }
 
     fn label_for(&self, key: &'static str, normal: &'static str, now: f64) -> &'static str {
-        if self.soon.iter().any(|(k, until)| *k == key && now < *until) {
-            "Muy pronto"
-        } else {
-            normal
+        self.soon.iter().find(|(k, _, until)| *k == key && now < *until).map_or(normal, |(_, t, _)| t)
+    }
+
+    fn live_refs(&self) -> usize {
+        self.refs.iter().filter(|r| r.dying.is_none()).count()
+    }
+
+    /// Recibe lo que cargó el hilo de referencias y crea las texturas.
+    fn poll_refs(&mut self, ctx: &egui::Context, now: f64) {
+        let dropped: Vec<std::path::PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            self.ref_loader.load_paths(ctx, dropped);
+        }
+        while let Ok(msg) = self.ref_loader.rx.try_recv() {
+            match msg {
+                reference::Msg::Picked(n) => {
+                    self.ref_loader.pending = if self.ref_loader.pending == usize::MAX { n } else { self.ref_loader.pending + n };
+                }
+                reference::Msg::Image(d) => {
+                    self.ref_loader.pending = self.ref_loader.pending.saturating_sub(1);
+                    let uid = self.next_uid;
+                    self.next_uid += 1;
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(d.size, &d.rgba);
+                    let tex = ctx.load_texture(format!("ref-{uid}"), ci, egui::TextureOptions::LINEAR);
+                    let first = self.live_refs() == 0;
+                    self.refs.push(RefImage {
+                        uid,
+                        name: d.name,
+                        tex,
+                        size: vec2(d.size[0] as f32, d.size[1] as f32),
+                        born: now,
+                        dying: None,
+                    });
+                    // la primera que llega se muestra; las demás esperan en las miniaturas
+                    if first {
+                        self.ref_current = self.refs.len() - 1;
+                        self.ref_visible = true;
+                    }
+                    if self.ref_loader.pending == 0 {
+                        self.mark("ref", "Lista", now);
+                    }
+                }
+                reference::Msg::Failed(e) => {
+                    self.ref_loader.pending = self.ref_loader.pending.saturating_sub(1);
+                    self.ref_error = Some((e, now));
+                    self.mark("ref", "No se pudo abrir", now);
+                }
+            }
+        }
+        // quitar las que terminaron de irse
+        let mut i = 0;
+        while i < self.refs.len() {
+            if self.refs[i].dying.is_some_and(|d| now - d > 0.6) {
+                self.refs.remove(i);
+                if self.ref_current > i || self.ref_current >= self.refs.len() {
+                    self.ref_current = self.ref_current.saturating_sub(1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn remove_ref(&mut self, i: usize, now: f64) {
+        self.refs[i].dying = Some(now);
+        if self.ref_current == i {
+            let pick = (0..self.refs.len())
+                .filter(|&j| j != i && self.refs[j].dying.is_none())
+                .min_by_key(|&j| (j as i64 - i as i64).abs());
+            if let Some(j) = pick {
+                self.ref_current = j;
+            }
+        }
+        if self.live_refs() == 0 {
+            self.ref_moving = false;
         }
     }
 
@@ -385,6 +495,7 @@ impl eframe::App for App {
                 for (k, tool) in [(egui::Key::B, Tool::Brush), (egui::Key::E, Tool::Eraser), (egui::Key::H, Tool::Hand)] {
                     if i.consume_key(egui::Modifiers::NONE, k) {
                         self.tool = tool;
+                        self.ref_moving = false;
                     }
                 }
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
@@ -395,6 +506,8 @@ impl eframe::App for App {
 
         // entrada escalonada: primero llega el contenedor, después el resto
         let intro = |delay: f32| since(&ctx, start, delay, 0.7, Curve::Content);
+
+        self.poll_refs(&ctx, now);
 
         self.top_bar(ui, &t, now, intro(0.0));
         self.tool_dock(ui, &t, intro(0.08));
@@ -418,7 +531,7 @@ impl eframe::App for App {
             }
         }
 
-        if let Some(next) = self.soon.iter().map(|(_, u)| *u).filter(|u| *u > now).reduce(f64::min) {
+        if let Some(next) = self.soon.iter().map(|(_, _, u)| *u).filter(|u| *u > now).reduce(f64::min) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(next - now));
         }
         if self.playing {
@@ -466,6 +579,28 @@ impl App {
 }
 
 // ---------------------------------------------------------------- barras
+
+/// Contenedor cuya altura se anima cuando cambia lo de adentro (nada aparece de golpe).
+fn grow(ui: &mut egui::Ui, id: Id, add: impl FnOnce(&mut egui::Ui)) {
+    let ctx = ui.ctx().clone();
+    let w = ui.available_width();
+    let top = ui.cursor().min;
+    let prev: Option<f32> = ctx.data(|d| d.get_temp(id));
+    let shown = prev.map(|h| anim(&ctx, id.with("h"), h, 0.5, Curve::Height));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_size(top, vec2(w, 4000.0)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    if let Some(sh) = shown {
+        let clip = Rect::from_min_max(pos2(top.x - 12.0, top.y - 12.0), pos2(top.x + w + 12.0, top.y + sh + 14.0));
+        child.set_clip_rect(clip.intersect(ui.clip_rect()));
+    }
+    add(&mut child);
+    let h = child.min_rect().height();
+    ctx.data_mut(|d| d.insert_temp(id, h));
+    ui.allocate_exact_size(vec2(w, shown.unwrap_or(h)), Sense::hover());
+}
 
 fn tray_frame(t: &Tok, radius: u8, margin: egui::Margin) -> egui::Frame {
     egui::Frame::new()
@@ -520,15 +655,22 @@ impl App {
                             {
                                 self.clear_all();
                             }
-                            for (key, ic, normal) in [
-                                ("abrir", Icon::Folder, "Abrir"),
-                                ("guardar", Icon::Save, "Guardar"),
-                                ("ref", Icon::Image, "Referencia"),
-                            ] {
+                            for (key, ic, normal) in [("abrir", Icon::Folder, "Abrir"), ("guardar", Icon::Save, "Guardar")] {
                                 let l = self.label_for(key, normal, now);
                                 if pill(ui, t, Id::unique(("b", key)), Some(ic), l, Kind::Ghost, true).clicked() {
                                     self.mark_soon(key, now);
                                 }
+                            }
+                            let l = match self.ref_loader.pending {
+                                0 => self.label_for("ref", "Referencia", now),
+                                usize::MAX => "Eligiendo…",
+                                _ => "Cargando…",
+                            };
+                            if pill(ui, t, Id::unique(("b", "ref")), Some(Icon::Image), l, Kind::Ghost, true)
+                                .on_hover_text("Imágenes para calcar encima (no se exportan).\nTambién puedes arrastrarlas a la ventana.")
+                                .clicked()
+                            {
+                                self.ref_loader.pick(ui.ctx());
                             }
                             vdivider(ui, t, 40.0);
                             let (cu, cr) = (!self.undo.is_empty(), !self.redo.is_empty());
@@ -615,6 +757,7 @@ impl App {
                         icon(ui.painter(), *ic, r.center(), 22.0 * (1.0 - 0.08 * press), col);
                         if resp.on_hover_text(*tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.tool = *tool;
+                            self.ref_moving = false;
                         }
                     }
                     ui.add_space(6.0);
@@ -657,6 +800,8 @@ impl App {
                         self.wiggle_section(ui, t);
                         ui.add_space(18.0);
                         self.layers_section(ui, t, now);
+                        ui.add_space(18.0);
+                        self.reference_section(ui, t, now);
                         ui.add_space(18.0);
                         self.canvas_section(ui, t);
                     });
@@ -951,6 +1096,230 @@ impl App {
         });
     }
 
+    fn reference_section(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
+        let ctx = ui.ctx().clone();
+        let live = self.live_refs();
+        let help = match self.refs.get(self.ref_current).filter(|r| r.dying.is_none()) {
+            Some(r) => {
+                let name: String = if r.name.chars().count() > 21 {
+                    r.name.chars().take(20).collect::<String>() + "…"
+                } else {
+                    r.name.clone()
+                };
+                format!("«{name}» · no se exporta")
+            }
+            None => "Imagen para calcar · no se exporta".to_owned(),
+        };
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 48.0);
+                section(ui, t, "Referencia", &help);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                let ic = if self.ref_visible { Icon::Eye } else { Icon::EyeOff };
+                if pill_sized(ui, t, Id::unique("ref-eye"), ic, 38.0, live > 0, Kind::Soft)
+                    .on_hover_text("Mostrar / ocultar la referencia")
+                    .clicked()
+                {
+                    self.ref_visible = !self.ref_visible;
+                }
+            });
+        });
+
+        let has = anim_bool(&ctx, Id::unique("ref-has"), live > 0, (0.45, Curve::Content), (0.3, Curve::Ease));
+        grow(ui, Id::unique("ref-grow"), |ui| {
+            if live == 0 && self.refs.is_empty() {
+                ui.multiply_opacity(1.0 - has);
+                self.ref_empty_card(ui, t);
+            } else {
+                ui.multiply_opacity(has.max(0.0));
+                self.ref_thumbs(ui, t, now);
+                ui.add_space(10.0);
+                slider(ui, t, Id::unique("sl-ref-op"), "Opacidad", &mut self.ref_opacity, 0.05..=1.0, 0.01, |v| {
+                    format!("{:.0}%", v * 100.0)
+                });
+                ui.add_space(4.0);
+                slider(ui, t, Id::unique("sl-ref-s"), "Tamaño", &mut self.ref_scale, 0.2..=3.0, 0.01, |v| {
+                    format!("{:.0}%", v * 100.0)
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (kind, l) =
+                        if self.ref_moving { (Kind::Primary, "Listo") } else { (Kind::Soft, "Mover") };
+                    if pill(ui, t, Id::unique("ref-move"), Some(Icon::Move), l, kind, live > 0)
+                        .on_hover_text("Arrastra la referencia en el lienzo")
+                        .clicked()
+                    {
+                        self.ref_moving = !self.ref_moving;
+                    }
+                    let off = self.ref_offset.length() > 0.5 || (self.ref_scale - 1.0).abs() > 0.005;
+                    if pill(ui, t, Id::unique("ref-center"), Some(Icon::Fit), "Centrar", Kind::Soft, off)
+                        .on_hover_text("Vuelve a su tamaño y posición")
+                        .clicked()
+                    {
+                        self.ref_offset = Vec2::ZERO;
+                        self.ref_scale = 1.0;
+                    }
+                });
+            }
+        });
+        if let Some((e, at)) = &self.ref_error {
+            let a = 1.0 - since(&ctx, *at + 3.0, 0.0, 0.5, Curve::EaseIn);
+            if a <= 0.0 {
+                self.ref_error = None;
+            } else {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(format!("No se pudo abrir {e}")).font(regular(12.0)).color(t.mut_.gamma_multiply(a)));
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Tarjeta vacía: clic para elegir imágenes (o arrastrarlas a la ventana).
+    fn ref_empty_card(&mut self, ui: &mut egui::Ui, t: &Tok) {
+        let ctx = ui.ctx().clone();
+        let w = ui.available_width();
+        let (r, resp) = ui.allocate_exact_size(vec2(w, 84.0), Sense::click());
+        let hov = anim_bool(&ctx, Id::unique("ref-empty-h"), resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
+        let press = anim_bool(&ctx, Id::unique("ref-empty-p"), resp.is_pointer_button_down_on(), (0.15, Curve::Bounce), (0.45, Curve::Bounce));
+        let r2 = Rect::from_center_size(r.center(), r.size() * (1.0 - 0.02 * press));
+        let p = ui.painter();
+        p.rect_filled(r2, 20.0, t.fill.lerp_to_gamma(t.ink_on_tray(0.12), hov * 0.6));
+        icon(p, Icon::Image, pos2(r2.left() + 34.0, r2.center().y - 1.5 * hov), 22.0, t.ink);
+        let busy = self.ref_loader.busy();
+        let title = if busy { "Cargando…" } else { "Añadir imágenes" };
+        paint_swap(ui, p, Id::unique("ref-empty-t"), title, pos2(r2.left() + 62.0, r2.center().y - 9.0), Align2::LEFT_CENTER, medium(13.5), t.ink);
+        p.text(r2.left_center() + vec2(62.0, 10.0), Align2::LEFT_CENTER, "o arrástralas a la ventana", regular(12.0), t.mut_);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.ref_loader.pick(&ctx);
+        }
+    }
+
+    /// Miniaturas: clic para elegir cuál se ve, × para quitarla, + para añadir más.
+    fn ref_thumbs(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
+        let ctx = ui.ctx().clone();
+        const S: f32 = 64.0;
+        const GAP: f32 = 8.0;
+        let w = ui.available_width();
+        let cols = (((w + GAP) / (S + GAP)).floor() as usize).max(1);
+        // las que se van no ocupan lugar (las demás se deslizan a su sitio)
+        let slots: Vec<Option<usize>> = {
+            let mut k = 0;
+            self.refs
+                .iter()
+                .map(|r| {
+                    if r.dying.is_none() {
+                        k += 1;
+                        Some(k - 1)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let n_tiles = self.live_refs() + 1;
+        let rows = n_tiles.div_ceil(cols);
+        let target_h = rows as f32 * (S + GAP) - GAP;
+        let h = anim(&ctx, Id::unique("ref-thumbs-h"), target_h, 0.5, Curve::Height);
+        let (area, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        let pos_of = |k: usize| area.min + vec2((k % cols) as f32 * (S + GAP), (k / cols) as f32 * (S + GAP));
+
+        let mut select = None;
+        let mut remove = None;
+        for (i, r) in self.refs.iter().enumerate() {
+            let id = Id::unique(("ref-th", r.uid));
+            let slot = slots[i].unwrap_or(0);
+            let target = pos_of(slot);
+            let x = anim(&ctx, id.with("x"), target.x, 0.5, Curve::BounceSoft);
+            let y = anim(&ctx, id.with("y"), target.y, 0.5, Curve::BounceSoft);
+            let born = since(&ctx, r.born, 0.0, 0.5, Curve::Bounce);
+            let gone = r.dying.map_or(0.0, |d| since(&ctx, d, 0.0, 0.35, Curve::EaseIn));
+            let k = (born * (1.0 - gone)).max(0.0);
+            if k <= 0.01 {
+                continue;
+            }
+            let alive = r.dying.is_none();
+            let rect = Rect::from_min_size(pos2(x, y), vec2(S, S));
+            let resp = ui.interact(rect, id, if alive { Sense::click() } else { Sense::hover() });
+            let sel = anim_bool(&ctx, id.with("s"), alive && i == self.ref_current, (0.4, Curve::Bounce), (0.3, Curve::Ease));
+            let hov = anim_bool(&ctx, id.with("h"), alive && resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
+            let vr = Rect::from_center_size(rect.center() - vec2(0.0, 2.0 * hov), rect.size() * (0.6 + 0.4 * k));
+            let p = ui.painter().with_clip_rect(ui.clip_rect());
+            let a = k.min(1.0);
+            p.add(t.knob_shadow().as_shape(vr, 16.0));
+            p.rect_filled(vr, 16.0, PAPER.gamma_multiply(a));
+            // imagen entera dentro de la miniatura
+            let inner = vr.shrink(6.0);
+            let f = (inner.width() / r.size.x).min(inner.height() / r.size.y);
+            let ir = Rect::from_center_size(inner.center(), r.size * f);
+            egui::Image::new((r.tex.id(), ir.size()))
+                .corner_radius(6)
+                .tint(Color32::WHITE.gamma_multiply(a))
+                .paint_at(ui, ir);
+            // anillo de la seleccionada (invertido, como el resto de la interfaz)
+            if sel > 0.01 {
+                p.rect_stroke(vr.expand(1.0 + 1.5 * sel), 17.0, Stroke::new(2.5 * sel, t.ink.gamma_multiply(a)), egui::StrokeKind::Outside);
+            }
+            // botón quitar (aparece al pasar)
+            let xr = Rect::from_center_size(vr.right_top() + vec2(-12.0, 12.0), vec2(22.0, 22.0));
+            let xb = ui.interact(xr, id.with("x-btn"), if alive && hov > 0.5 { Sense::click() } else { Sense::hover() });
+            let xh = anim_bool(&ctx, id.with("xh"), xb.hovered(), (0.25, Curve::Ease), (0.25, Curve::Ease));
+            if hov > 0.01 {
+                p.circle_filled(xr.center(), 10.0 + 1.0 * xh, t.ink.gamma_multiply(hov * (0.85 + 0.15 * xh) * a));
+                let c = xr.center();
+                let d = 3.5;
+                let st = Stroke::new(1.6, t.tray.gamma_multiply(hov * a));
+                p.line_segment([c - vec2(d, d), c + vec2(d, d)], st);
+                p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], st);
+            }
+            if xb.on_hover_text("Quitar").clicked() {
+                remove = Some(i);
+            } else if resp.clicked() {
+                select = Some(i);
+            }
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
+        // casilla "+" al final
+        let k_add = n_tiles - 1;
+        let target = pos_of(k_add);
+        let id = Id::unique("ref-add-tile");
+        let x = anim(&ctx, id.with("x"), target.x, 0.5, Curve::BounceSoft);
+        let y = anim(&ctx, id.with("y"), target.y, 0.5, Curve::BounceSoft);
+        let rect = Rect::from_min_size(pos2(x, y), vec2(S, S));
+        let resp = ui.interact(rect, id, Sense::click());
+        let hov = anim_bool(&ctx, id.with("h"), resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
+        let press = anim_bool(&ctx, id.with("p"), resp.is_pointer_button_down_on(), (0.15, Curve::Bounce), (0.45, Curve::Bounce));
+        let vr = Rect::from_center_size(rect.center() - vec2(0.0, 2.0 * hov * (1.0 - press)), rect.size() * (1.0 - 0.05 * press));
+        let p = ui.painter();
+        p.rect_filled(vr, 16.0, t.fill.lerp_to_gamma(t.ink_on_tray(0.12), hov * 0.6));
+        let busy = self.ref_loader.busy();
+        let spin = anim_bool(&ctx, id.with("busy"), busy, (0.3, Curve::Ease), (0.3, Curve::Ease));
+        icon(p, Icon::Plus, vr.center(), 20.0, t.ink.gamma_multiply(1.0 - spin));
+        if spin > 0.01 {
+            // tres puntos que laten mientras carga
+            for j in 0..3 {
+                let ph = ((now * 4.0) as f32 - j as f32 * 0.7).sin() * 0.5 + 0.5;
+                p.circle_filled(vr.center() + vec2((j as f32 - 1.0) * 9.0, 0.0), 2.5 + 1.0 * ph, t.ink.gamma_multiply(spin * (0.4 + 0.6 * ph)));
+            }
+            ctx.request_repaint();
+        }
+        if resp.on_hover_text("Añadir imágenes").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.ref_loader.pick(&ctx);
+        }
+
+        if let Some(i) = select {
+            self.ref_current = i;
+            self.ref_visible = true;
+        }
+        if let Some(i) = remove {
+            self.remove_ref(i, now);
+        }
+    }
+
     fn canvas_section(&mut self, ui: &mut egui::Ui, t: &Tok) {
         section(ui, t, "Lienzo", "1000 × 1000 px");
         let ctx = ui.ctx().clone();
@@ -1042,10 +1411,15 @@ impl App {
                 painter.rect_stroke(doc, 10.0, Stroke::new(1.0, t.rule), egui::StrokeKind::Outside);
 
                 // entrada del ratón
+                let moving_ref = self.ref_moving && self.live_refs() > 0;
                 let middle = resp.dragged_by(egui::PointerButton::Middle);
                 if (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary)) || middle {
                     self.view_anim = None;
                     self.pan += resp.drag_delta();
+                } else if moving_ref {
+                    if resp.dragged_by(egui::PointerButton::Primary) {
+                        self.ref_offset += resp.drag_delta() / self.zoom;
+                    }
                 } else if let Some(mp) = resp.interact_pointer_pos() {
                     let dp = to_doc(mp);
                     match self.tool {
@@ -1098,8 +1472,48 @@ impl App {
                     }
                 }
 
-                // capas (la visibilidad y la opacidad se animan)
                 let doc_painter = painter.with_clip_rect(doc.intersect(area));
+
+                // referencias (calco): debajo de los trazos; cambiar de imagen cruza suave
+                let ref_on = anim_bool(&ctx, Id::unique("ref-on"), self.ref_visible, (0.35, Curve::Ease), (0.3, Curve::Ease));
+                let ref_op = anim(&ctx, Id::unique("ref-op"), self.ref_opacity, 0.3, Curve::Ease);
+                let dragging_ref = moving_ref && resp.dragged_by(egui::PointerButton::Primary);
+                let tau = if dragging_ref { 0.02 } else { 0.09 };
+                let rs = glide(&ctx, Id::unique("ref-s"), self.ref_scale, 0.09);
+                let ro = vec2(
+                    glide(&ctx, Id::unique("ref-ox"), self.ref_offset.x, tau),
+                    glide(&ctx, Id::unique("ref-oy"), self.ref_offset.y, tau),
+                );
+                let mut outline = None;
+                for (i, r) in self.refs.iter().enumerate() {
+                    let id = Id::unique(("ref", r.uid));
+                    let sel = anim_bool(
+                        &ctx,
+                        id.with("cv"),
+                        i == self.ref_current && r.dying.is_none(),
+                        (0.4, Curve::Ease),
+                        (0.4, Curve::Ease),
+                    );
+                    let born = since(&ctx, r.born, 0.0, 0.5, Curve::Content);
+                    let a = ref_op * ref_on * sel * born * intro;
+                    if a < 0.003 {
+                        continue;
+                    }
+                    let rr = reference::fit_rect(r.size, vec2(CANVAS_W, CANVAS_H), rs, ro);
+                    let sr = Rect::from_min_max(to_screen(rr.min), to_screen(rr.max));
+                    doc_painter.image(r.tex.id(), sr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(a));
+                    if i == self.ref_current {
+                        outline = Some(sr);
+                    }
+                }
+                // contorno mientras se mueve la referencia
+                let mv = anim_bool(&ctx, Id::unique("ref-mv"), moving_ref, (0.3, Curve::Ease), (0.25, Curve::Ease));
+                if let Some(sr) = outline.filter(|_| mv > 0.01) {
+                    painter.rect_stroke(sr, 4.0, Stroke::new(1.5, INK_FIXED.gamma_multiply(0.55 * mv)), egui::StrokeKind::Outside);
+                    painter.rect_stroke(sr.expand(1.5), 5.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.7 * mv)), egui::StrokeKind::Outside);
+                }
+
+                // capas (la visibilidad y la opacidad se animan)
                 for (li, layer) in self.layers.iter().enumerate() {
                     let id = Id::unique(("layer", layer.uid));
                     let vis = anim_bool(
@@ -1131,7 +1545,8 @@ impl App {
                 }
 
                 // pista cuando está vacío (se desvanece al empezar)
-                let empty = self.layers.iter().all(|l| l.strokes.is_empty()) && self.current.is_none();
+                let empty =
+                    self.layers.iter().all(|l| l.strokes.is_empty()) && self.current.is_none() && self.live_refs() == 0;
                 let ha = anim_bool(&ctx, Id::unique("hint"), empty, (0.5, Curve::Content), (0.25, Curve::EaseIn)) * intro;
                 if ha > 0.01 {
                     let c = doc.center() + vec2(0.0, 8.0 * (1.0 - ha));
@@ -1146,8 +1561,31 @@ impl App {
                     );
                 }
 
+                // soltar imágenes sobre la ventana → referencia
+                let over = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                let drop_a = anim_bool(&ctx, Id::unique("drop"), over, (0.3, Curve::Content), (0.25, Curve::EaseIn));
+                if drop_a > 0.01 {
+                    let box_r = area.shrink(18.0);
+                    painter.rect_filled(box_r, 30.0, t.bg.gamma_multiply(0.82 * drop_a));
+                    painter.rect_stroke(box_r, 30.0, Stroke::new(2.0, t.ink.gamma_multiply(0.35 * drop_a)), egui::StrokeKind::Inside);
+                    let c = box_r.center() + vec2(0.0, 10.0 * (1.0 - drop_a));
+                    icon(&painter, Icon::Image, c - vec2(0.0, 44.0), 34.0, t.ink.gamma_multiply(drop_a));
+                    painter.text(c, Align2::CENTER_CENTER, "Suelta para usar como referencia", medium(20.0), t.ink.gamma_multiply(drop_a));
+                    painter.text(
+                        c + vec2(0.0, 28.0),
+                        Align2::CENTER_CENTER,
+                        "Se ve debajo del dibujo y no se exporta",
+                        regular(14.0),
+                        t.mut_.gamma_multiply(drop_a),
+                    );
+                }
+
                 // cursor
-                if let Some(hp) = resp.hover_pos() {
+                if moving_ref {
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                    }
+                } else if let Some(hp) = resp.hover_pos() {
                     match self.tool {
                         Tool::Brush => {
                             let r = (self.width * self.zoom * 0.5).max(2.0);
