@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod anim;
+mod export;
 mod icons;
 mod reference;
 mod theme;
@@ -167,6 +168,15 @@ struct App {
     ref_moving: bool,
     ref_loader: reference::Loader,
     ref_error: Option<(String, f64)>,
+    export_open: bool,
+    export_btn: Rect,
+    export_format: export::Format,
+    export_scale: usize,
+    export_crop: bool,
+    exporter: export::Exporter,
+    export_progress: (usize, usize),
+    export_done: Option<std::path::PathBuf>,
+    export_msg: Option<(String, f64)>,
     logo: Option<egui::TextureHandle>,
     start: Option<f64>,
     tray_w: f32,
@@ -224,6 +234,15 @@ impl App {
             ref_moving: false,
             ref_loader,
             ref_error: None,
+            export_open: false,
+            export_btn: Rect::NOTHING,
+            export_format: export::Format::Sheet,
+            export_scale: 0,
+            export_crop: true,
+            exporter: export::Exporter::new(),
+            export_progress: (0, 0),
+            export_done: None,
+            export_msg: None,
             logo,
             start: None,
             tray_w: 470.0,
@@ -514,6 +533,8 @@ impl eframe::App for App {
         self.right_panel(ui, &t, now, intro(0.16));
         self.canvas(ui, &t, now, intro(0.24));
 
+        self.poll_export(now);
+        self.export_popover(&ctx, &t, now);
         self.update_notice(&ctx, &t, now);
 
         // capas que terminaron de irse
@@ -579,6 +600,27 @@ impl App {
 }
 
 // ---------------------------------------------------------------- barras
+
+/// Fila con título, ayuda e interruptor (la perilla rebota).
+fn switch_row(ui: &mut egui::Ui, t: &Tok, id: Id, title: &str, sub: &str, value: &mut bool) {
+    let ctx = ui.ctx().clone();
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
+    let hov = anim_bool(&ctx, id.with("h"), resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
+    let p = ui.painter();
+    p.rect_filled(r, 18.0, t.fill.lerp_to_gamma(t.ink_on_tray(0.12), hov * 0.6));
+    p.text(r.left_center() + vec2(16.0, -9.0), Align2::LEFT_CENTER, title, medium(13.5), t.ink);
+    p.text(r.left_center() + vec2(16.0, 10.0), Align2::LEFT_CENTER, sub, regular(12.0), t.mut_);
+    let sw = Rect::from_center_size(pos2(r.right() - 36.0, r.center().y), vec2(46.0, 28.0));
+    let k = anim(&ctx, id.with("k"), if *value { 1.0 } else { 0.0 }, 0.55, Curve::Bounce);
+    let kc = k.clamp(0.0, 1.0);
+    p.rect_filled(sw, 14.0, t.ink_on_tray(0.18).lerp_to_gamma(t.ink, kc));
+    let kx = sw.left() + 14.0 + k * (sw.width() - 28.0);
+    p.circle_filled(pos2(kx, sw.center().y), 10.5, t.tray);
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        *value = !*value;
+    }
+}
 
 /// Contenedor cuya altura se anima cuando cambia lo de adentro (nada aparece de golpe).
 fn grow(ui: &mut egui::Ui, id: Id, add: impl FnOnce(&mut egui::Ui)) {
@@ -700,12 +742,12 @@ impl App {
                 ui.scope_builder(
                     UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)),
                     |ui| {
-                        let l = self.label_for("export", "Exportar", now);
-                        if pill(ui, t, Id::unique("b-export"), Some(Icon::Download), l, Kind::Primary, true)
-                            .on_hover_text("PNG / GIF con fondo transparente")
-                            .clicked()
-                        {
-                            self.mark_soon("export", now);
+                        let l = if self.exporter.busy { "Exportando…" } else { self.label_for("export", "Exportar", now) };
+                        let r = pill(ui, t, Id::unique("b-export"), Some(Icon::Download), l, Kind::Primary, true)
+                            .on_hover_text("Secuencia PNG, tira, GIF o APNG");
+                        self.export_btn = r.rect;
+                        if r.clicked() {
+                            self.export_open = !self.export_open;
                         }
                         ui.add_space(6.0);
                         theme_switch(ui, t, Id::unique("theme-switch"), &mut self.dark).on_hover_text("Claro / oscuro");
@@ -1322,23 +1364,187 @@ impl App {
 
     fn canvas_section(&mut self, ui: &mut egui::Ui, t: &Tok) {
         section(ui, t, "Lienzo", "1000 × 1000 px");
-        let ctx = ui.ctx().clone();
+        switch_row(ui, t, Id::unique("tr"), "Exportar sin fondo", "Ideal para PNGTuber", &mut self.export_transparent);
+    }
+
+    // ------------------------------------------------------------ exportar
+
+    fn export_job(&self) -> export::Job {
+        let layers = self
+            .layers
+            .iter()
+            .filter(|l| l.visible && l.dying.is_none())
+            .map(|l| export::LayerSnap {
+                strokes: l.strokes.clone(),
+                amount: l.wiggle_amount,
+                fps: l.wiggle_fps,
+                variants: l.variants(),
+                opacity: l.opacity,
+            })
+            .collect();
+        export::Job {
+            layers,
+            format: self.export_format,
+            scale: [1.0, 0.5, 0.25][self.export_scale],
+            transparent: self.export_transparent,
+            crop: self.export_crop,
+        }
+    }
+
+    fn poll_export(&mut self, now: f64) {
+        while let Ok(m) = self.exporter.rx.try_recv() {
+            match m {
+                export::Msg::Cancelled => self.exporter.busy = false,
+                export::Msg::Progress(i, n) => self.export_progress = (i, n),
+                export::Msg::Done(p) => {
+                    self.exporter.busy = false;
+                    self.export_done = Some(p);
+                    self.mark("export", "Exportado", now);
+                    self.mark("export-go", "Exportado", now);
+                }
+                export::Msg::Failed(e) => {
+                    self.exporter.busy = false;
+                    self.export_msg = Some((e, now));
+                    self.mark("export-go", "No se pudo exportar", now);
+                }
+            }
+        }
+    }
+
+    /// Panel que baja desde el botón Exportar (con rebote); se cierra al hacer clic fuera o con Esc.
+    fn export_popover(&mut self, ctx: &egui::Context, t: &Tok, now: f64) {
+        let k = anim_bool(ctx, Id::unique("exp-open"), self.export_open, (0.5, Curve::Bounce), (0.22, Curve::EaseIn));
+        if k <= 0.005 {
+            return;
+        }
+        let pos = pos2(self.export_btn.right(), self.export_btn.bottom() + 10.0 - 12.0 * (1.0 - k));
+        let resp = egui::Area::new(Id::unique("export-pop"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(k.clamp(0.0, 1.0));
+                let w = 340.0;
+                egui::Frame::new()
+                    .fill(t.tray)
+                    .corner_radius(26)
+                    .shadow(t.soft_shadow(1.0))
+                    .stroke(Stroke::new(1.0, t.rule))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        self.export_body(ui, t, now);
+                    });
+            });
+        if self.export_open {
+            let rect = resp.response.rect;
+            let clicked_out = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p) && !self.export_btn.contains(p))
+            });
+            if clicked_out || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.export_open = false;
+            }
+        }
+    }
+
+    fn export_body(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
+        let job = self.export_job();
+        let has_ink = job.layers.iter().any(|l| !l.strokes.is_empty());
+        let (fps, frames) = export::timing(&job.layers);
+        let help = if has_ink {
+            format!("{frames} frames · {fps} fps · bucle perfecto")
+        } else {
+            "Dibuja algo primero".to_owned()
+        };
+        section(ui, t, "Exportar", &help);
+        ui.add_space(4.0);
+        let names: Vec<&str> = export::Format::ALL.iter().map(|f| f.label()).collect();
+        let cur = export::Format::ALL.iter().position(|f| *f == self.export_format);
+        if let Some(i) = segmented(ui, t, Id::unique("exp-fmt"), &names, cur) {
+            self.export_format = export::Format::ALL[i];
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        paint_swap(ui, ui.painter(), Id::unique("exp-fmt-help"), self.export_format.help(), r.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, regular(12.5), t.mut_);
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Tamaño").font(medium(13.5)).color(t.ink));
+        ui.add_space(2.0);
+        if let Some(i) = segmented(ui, t, Id::unique("exp-scale"), &["100 %", "50 %", "25 %"], Some(self.export_scale)) {
+            self.export_scale = i;
+        }
+        ui.add_space(10.0);
+        switch_row(ui, t, Id::unique("exp-tr"), "Sin fondo", "Transparente (si no, blanco)", &mut self.export_transparent);
+        ui.add_space(6.0);
+        switch_row(ui, t, Id::unique("exp-crop"), "Recortar al dibujo", "Quita el espacio vacío alrededor", &mut self.export_crop);
+        ui.add_space(14.0);
+
+        let busy = self.exporter.busy;
+        let label = if busy {
+            let (i, n) = self.export_progress;
+            if n == 0 { "Eligiendo dónde…".to_owned() } else { format!("Exportando {i}/{n}") }
+        } else {
+            self.label_for("export-go", "Guardar…", now).to_owned()
+        };
         let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
-        let hov = anim_bool(&ctx, Id::unique("tr-h"), resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
+        let (r, resp) = ui.allocate_exact_size(vec2(w, 46.0), if has_ink && !busy { Sense::click() } else { Sense::hover() });
+        let ctx = ui.ctx().clone();
+        let id = Id::unique("exp-go");
+        let hov = anim_bool(&ctx, id.with("h"), resp.hovered() && has_ink, (0.3, Curve::Ease), (0.3, Curve::Ease));
+        let press = anim_bool(&ctx, id.with("p"), resp.is_pointer_button_down_on(), (0.15, Curve::Bounce), (0.45, Curve::Bounce));
+        let en = anim_bool(&ctx, id.with("e"), has_ink, (0.3, Curve::Ease), (0.3, Curve::Ease));
+        let rr = Rect::from_center_size(r.center() - vec2(0.0, 1.5 * hov * (1.0 - press)), r.size() * (1.0 - 0.03 * press));
         let p = ui.painter();
-        p.rect_filled(r, 18.0, t.fill.lerp_to_gamma(t.ink_on_tray(0.12), hov * 0.6));
-        p.text(r.left_center() + vec2(16.0, -9.0), Align2::LEFT_CENTER, "Exportar sin fondo", medium(13.5), t.ink);
-        p.text(r.left_center() + vec2(16.0, 10.0), Align2::LEFT_CENTER, "Ideal para PNGTuber", regular(12.0), t.mut_);
-        // interruptor
-        let sw = Rect::from_center_size(pos2(r.right() - 36.0, r.center().y), vec2(46.0, 28.0));
-        let k = anim(&ctx, Id::unique("tr-k"), if self.export_transparent { 1.0 } else { 0.0 }, 0.55, Curve::Bounce);
-        let kc = k.clamp(0.0, 1.0);
-        p.rect_filled(sw, 14.0, t.ink_on_tray(0.18).lerp_to_gamma(t.ink, kc));
-        let kx = sw.left() + 14.0 + k * (sw.width() - 28.0);
-        p.circle_filled(pos2(kx, sw.center().y), 10.5, t.tray);
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            self.export_transparent = !self.export_transparent;
+        p.add(t.soft_shadow(hov).as_shape(rr, 23.0));
+        p.rect_filled(rr, 23.0, t.ink.gamma_multiply(0.35 + 0.65 * en));
+        // barra de progreso dentro del botón
+        let (i, n) = self.export_progress;
+        let target = if busy && n > 0 { i as f32 / n as f32 } else if busy { 0.0 } else { 1.0 };
+        let shown = glide(&ctx, id.with("prog"), target, 0.08);
+        let pa = anim_bool(&ctx, id.with("pa"), busy, (0.25, Curve::Ease), (0.6, Curve::Ease));
+        if pa > 0.01 {
+            let bar = Rect::from_min_max(rr.min, pos2(rr.left() + rr.width() * shown, rr.bottom()));
+            p.with_clip_rect(bar).rect_filled(rr, 23.0, t.tray.gamma_multiply(0.18 * pa));
+        }
+        paint_swap(ui, p, id.with("t"), &label, rr.center(), Align2::CENTER_CENTER, medium(14.5), t.tray);
+        if resp.on_hover_cursor(if has_ink && !busy { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default }).clicked() {
+            self.export_progress = (0, 0);
+            self.export_done = None;
+            self.exporter.start(&ctx, job);
+        }
+
+        // después de exportar: mostrar en el Explorador
+        let done_a = anim_bool(&ctx, Id::unique("exp-done"), self.export_done.is_some() && !busy, (0.45, Curve::Content), (0.2, Curve::EaseIn));
+        if done_a > 0.01 {
+            ui.add_space(8.0 * done_a);
+            ui.scope(|ui| {
+                ui.multiply_opacity(done_a);
+                ui.horizontal(|ui| {
+                    let name = self
+                        .export_done
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if pill(ui, t, Id::unique("exp-show"), Some(Icon::Folder), "Mostrar en carpeta", Kind::Soft, true)
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        if let Some(p) = &self.export_done {
+                            let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
+                        }
+                    }
+                });
+            });
+        }
+        if let Some((e, at)) = &self.export_msg {
+            let a = 1.0 - since(&ctx, *at + 4.0, 0.0, 0.5, Curve::EaseIn);
+            if a <= 0.0 {
+                self.export_msg = None;
+            } else {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(e.as_str()).font(regular(12.0)).color(t.mut_.gamma_multiply(a)));
+                ctx.request_repaint();
+            }
         }
     }
 

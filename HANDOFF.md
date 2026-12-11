@@ -63,7 +63,16 @@ Ya funciona: pincel, borrador por trazo, mover (H o botón central), zoom con ru
 opacidad), temblor por capa, play/pausa (Espacio), Nuevo (borra todo, se puede deshacer), tema
 claro/oscuro, interruptor "Exportar sin fondo" (aún solo guarda la preferencia), actualizador.
 Atajos: B pincel, E borrador, H mover, Espacio play/pausa.
-Sin hacer aún (el botón cruza a "Muy pronto"): **Abrir, Guardar, Exportar**.
+Sin hacer aún (el botón cruza a "Muy pronto"): **Abrir, Guardar**.
+
+**Exportar (hecho 11 dic, sin publicar aún)** — `src/export.rs` + `export_popover` en `main.rs`: el botón abre un
+panel que baja con rebote (clic fuera / Esc lo cierra). Formatos: **Secuencia** (carpeta, `frame_01.png`…),
+**Tira** (spritesheet horizontal, para PNGTuber Plus; es el predeterminado), **GIF** (transparencia de 1 bit,
+corte en alfa 128) y **APNG** (crate `png`). Tamaño 100/50/25 %, Sin fondo (mismo ajuste que en Lienzo), Recortar al
+dibujo (caja de todos los frames + 6 px). Rasteriza con `tiny-skia` (cada capa en su pixmap y luego con su opacidad;
+trazos con extremos redondos). Bucle perfecto: fps = el mayor de las capas, frames = mcm de los periodos
+(variantes/fps) — `export::timing`, máx. 240. Solo capas visibles; la referencia nunca. Hilo aparte, progreso en el
+botón; luego "Mostrar en carpeta". Pruebas en `export::tests` (escriben los 4 formatos en %TEMP%).
 
 **Referencia (hecha 11 dic, sin publicar aún)** — `src/reference.rs` + `reference_section` en `main.rs`:
 botón "Referencia" (diálogo `rfd`, varias imágenes, abre en `Downloads\Personaje\Mini`), arrastrar imágenes a la
@@ -75,9 +84,7 @@ de la sección. Estado NO se guarda aún (entrará en el `.dan` de Guardar/Abrir
 
 ## Siguiente sesión (acordado con Evan: "las demás cosas las mejoramos en la siguiente sesión")
 1. ~~Referencia~~ (hecha).
-2. **Exportar** con fondo transparente (o blanco si el interruptor está apagado): secuencia PNG
-   (lo que usa PNGTuber Plus), GIF y APNG. Rasterizar los trazos fuera de pantalla (p. ej. `tiny-skia`),
-   un frame por variante. Confirmación en el mismo botón ("Exportar → Exportado").
+2. ~~Exportar~~ (hecho).
 3. **Guardar/Abrir** proyecto (`.dan` = JSON con serde: capas, trazos, ajustes).
 4. Después: relleno, cuentagotas, deshacer que sobreviva a cambios de capas (hoy borrar/subir capa limpia el
    historial), recordar tema y ventana entre sesiones.
