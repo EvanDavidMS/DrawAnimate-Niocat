@@ -137,6 +137,9 @@ enum Action {
     Resized { from: Vec2, to: Vec2 },
 }
 
+/// Máximo de frames (variantes) de temblor por capa.
+pub const MAX_FRAMES: usize = 12;
+
 const PRESETS: [(&str, f32, f32); 3] = [("Suave", 1.0, 8.0), ("Normal", 2.0, 10.0), ("Loco", 4.5, 14.0)];
 
 struct ViewAnim {
@@ -193,6 +196,8 @@ struct App {
     export_btn: Rect,
     export_format: export::Format,
     export_scale: usize,
+    /// segundos del MP4 (uno de `export::VIDEO_SECS`)
+    export_secs: u32,
     export_crop: bool,
     exporter: export::Exporter,
     export_progress: (usize, usize),
@@ -284,6 +289,7 @@ impl App {
             export_btn: Rect::NOTHING,
             export_format: export::Format::Sheet,
             export_scale: 0,
+            export_secs: 6,
             export_crop: true,
             exporter: export::Exporter::new(),
             export_progress: (0, 0),
@@ -386,6 +392,7 @@ impl App {
                 scale: self.export_scale,
                 transparent: self.export_transparent,
                 crop: self.export_crop,
+                video_secs: self.export_secs,
             },
             [self.canvas_size.x, self.canvas_size.y],
         )
@@ -429,7 +436,7 @@ impl App {
             l.opacity = lf.opacity.clamp(0.0, 1.0);
             l.wiggle_amount = lf.wiggle_amount.clamp(0.0, 8.0);
             l.wiggle_fps = lf.wiggle_fps.clamp(2.0, 24.0);
-            l.wiggle_variants = lf.wiggle_variants.clamp(2.0, 6.0);
+            l.wiggle_variants = lf.wiggle_variants.clamp(2.0, MAX_FRAMES as f32);
             l.strokes = lf
                 .strokes
                 .iter()
@@ -480,6 +487,7 @@ impl App {
         self.export_scale = f.export.scale.min(2);
         self.export_transparent = f.export.transparent;
         self.export_crop = f.export.crop;
+        self.export_secs = if export::VIDEO_SECS.contains(&f.export.video_secs) { f.export.video_secs } else { 6 };
         self.canvas_size = vec2(f.canvas[0].clamp(CANVAS_MIN, CANVAS_MAX), f.canvas[1].clamp(CANVAS_MIN, CANVAS_MAX));
         self.canvas_pending = self.canvas_size;
         self.refit = true;
@@ -1340,6 +1348,7 @@ impl App {
             transparent: self.export_transparent,
             crop: self.export_crop,
             canvas: self.canvas_size,
+            video_secs: self.export_secs,
         }
     }
 
@@ -1376,7 +1385,7 @@ impl App {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 ui.multiply_opacity(k.clamp(0.0, 1.0));
-                let w = 340.0;
+                let w = 380.0;
                 egui::Frame::new()
                     .fill(t.tray)
                     .corner_radius(26)
@@ -1424,6 +1433,34 @@ impl App {
         if let Some(i) = segmented(ui, t, Id::unique("exp-scale"), &["100 %", "50 %", "25 %"], Some(self.export_scale)) {
             self.export_scale = i;
         }
+        // Duración: solo para MP4 (aparece desplegándose; al irse primero se apaga)
+        let ctx_d = ui.ctx().clone();
+        let dur_k = anim_bool(&ctx_d, Id::unique("exp-dur"), self.export_format == export::Format::Mp4, (0.45, Curve::Content), (0.2, Curve::EaseIn));
+        grow(ui, Id::unique("exp-dur-grow"), |ui| {
+            if dur_k <= 0.01 {
+                return;
+            }
+            ui.multiply_opacity(dur_k.clamp(0.0, 1.0));
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Duración").font(medium(13.5)).color(t.ink));
+            ui.add_space(2.0);
+            let names: Vec<String> = export::VIDEO_SECS.iter().map(|s| format!("{s} s")).collect();
+            let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            let cur = export::VIDEO_SECS.iter().position(|s| *s == self.export_secs);
+            if let Some(i) = segmented(ui, t, Id::unique("exp-secs"), &names, cur) {
+                self.export_secs = export::VIDEO_SECS[i];
+            }
+            // lo que dura de verdad: vueltas completas para que el final empalme con el inicio
+            let loops = export::video_loops(frames, fps, self.export_secs);
+            let real = (frames * loops) as f32 / fps.max(1) as f32;
+            let txt = if has_ink {
+                format!("{:.1} s · el bucle se repite {loops} {}", real, if loops == 1 { "vez" } else { "veces" }).replace('.', ",")
+            } else {
+                String::new()
+            };
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            paint_swap(ui, ui.painter(), Id::unique("exp-secs-help"), &txt, r.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, regular(12.5), t.mut_);
+        });
         ui.add_space(10.0);
         switch_row(ui, t, Id::unique("exp-tr"), "Sin fondo", "Transparente (si no, blanco)", &mut self.export_transparent);
         ui.add_space(6.0);
@@ -1828,15 +1865,21 @@ impl App {
                 }
                 ui.add_space(6.0);
 
-                // frames: puntos quietos (uno por variante); solo se animan si cambia la cantidad
-                let layer = &self.layers[self.active];
-                let n = layer.variants();
-                let (fr, _) = ui.allocate_exact_size(vec2(6.0 * 14.0, 44.0), Sense::hover());
+                // frames: puntos quietos (uno por variante); solo se animan si cambia la cantidad.
+                // − / + quitan o agregan frames a la capa activa.
+                let n = self.layers[self.active].variants();
+                if round_icon(ui, t, Id::unique("fr-less"), Icon::Minus, 32.0, n > 2).on_hover_text("Quitar un frame").clicked() && n > 2 {
+                    self.layers[self.active].wiggle_variants = (n - 1) as f32;
+                }
                 let play_k = anim_bool(&ctx, Id::unique("fd-play"), self.playing, (0.3, Curve::Ease), (0.3, Curve::Ease));
+                let pres: Vec<f32> = (0..MAX_FRAMES)
+                    .map(|i| anim_bool(&ctx, Id::unique(("fd-p", i)), i < n, (0.45, Curve::Bounce), (0.3, Curve::EaseIn)).max(0.0))
+                    .collect();
+                // la fila ocupa lo que ocupan sus puntos: al agregar uno, todo se corre suave
+                let row_w = pres.iter().map(|p| 14.0 * p).sum::<f32>().max(1.0);
+                let (fr, _) = ui.allocate_exact_size(vec2(row_w, 44.0), Sense::hover());
                 let mut x = fr.left();
-                for i in 0..6 {
-                    let present = anim_bool(&ctx, Id::unique(("fd-p", i)), i < n, (0.45, Curve::Bounce), (0.3, Curve::EaseIn));
-                    let pr = present.max(0.0);
+                for &pr in &pres {
                     let w = 8.0 * pr;
                     if w > 0.3 {
                         let r = Rect::from_center_size(pos2(x + w * 0.5, fr.center().y), vec2(w, w));
@@ -1845,6 +1888,12 @@ impl App {
                     }
                     x += w + 6.0 * pr;
                 }
+                if round_icon(ui, t, Id::unique("fr-more"), Icon::Plus, 32.0, n < MAX_FRAMES).on_hover_text("Agregar un frame").clicked()
+                    && n < MAX_FRAMES
+                {
+                    self.layers[self.active].wiggle_variants = (n + 1) as f32;
+                }
+                let layer = &self.layers[self.active];
                 let info = format!("{n} frames · {:.0} fps", layer.wiggle_fps);
                 let (ir, _) = ui.allocate_exact_size(vec2(112.0, 44.0), Sense::hover());
                 paint_swap(ui, ui.painter(), Id::unique("fr-info"), &info, ir.left_center(), Align2::LEFT_CENTER, regular(13.0), t.mut_);

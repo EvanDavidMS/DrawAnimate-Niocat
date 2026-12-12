@@ -771,7 +771,7 @@ impl App {
         ui.add_space(4.0);
         slider(ui, t, Id::unique("sl-fps"), "Velocidad", &mut layer.wiggle_fps, 2.0..=24.0, 1.0, |v| format!("{v:.0} fps"));
         ui.add_space(4.0);
-        slider(ui, t, Id::unique("sl-var"), "Variantes", &mut layer.wiggle_variants, 2.0..=6.0, 1.0, |v| format!("{v:.0} frames"));
+        slider(ui, t, Id::unique("sl-var"), "Variantes", &mut layer.wiggle_variants, 2.0..=crate::MAX_FRAMES as f32, 1.0, |v| format!("{v:.0} frames"));
     }
 
     fn reference_section(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
@@ -925,8 +925,13 @@ impl App {
             let alive = r.dying.is_none();
             let rect = Rect::from_min_size(area.min + vec2(x, y), vec2(S, S));
             let resp = ui.interact(rect, id, if alive { Sense::click() } else { Sense::hover() });
+            // botón quitar: se registra ANTES de calcular el hover. Estar sobre la × cuenta como estar sobre
+            // la miniatura (si no, al entrar a la × la miniatura "perdía" el hover, la × se escondía y
+            // dejaba de aceptar clics: parpadeaba y no se podía quitar).
+            let xr = Rect::from_center_size(rect.right_top() + vec2(-12.0, 12.0), vec2(24.0, 24.0));
+            let xb = ui.interact(xr, id.with("x-btn"), if alive { Sense::click() } else { Sense::hover() });
             let sel = anim_bool(&ctx, id.with("s"), alive && i == self.ref_current, (0.4, Curve::Bounce), (0.3, Curve::Ease));
-            let hov = anim_bool(&ctx, id.with("h"), alive && resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
+            let hov = anim_bool(&ctx, id.with("h"), alive && (resp.hovered() || xb.hovered()), (0.3, Curve::Ease), (0.3, Curve::Ease));
             let vr = Rect::from_center_size(rect.center() - vec2(0.0, 2.0 * hov), rect.size() * (0.6 + 0.4 * k));
             let p = ui.painter().with_clip_rect(ui.clip_rect());
             let a = k.min(1.0);
@@ -945,23 +950,24 @@ impl App {
                 p.rect_stroke(vr.expand(1.0 + 1.5 * sel), 17.0, Stroke::new(2.5 * sel, t.ink.gamma_multiply(a)), egui::StrokeKind::Outside);
             }
             // botón quitar (aparece al pasar)
-            let xr = Rect::from_center_size(vr.right_top() + vec2(-12.0, 12.0), vec2(22.0, 22.0));
-            let xb = ui.interact(xr, id.with("x-btn"), if alive && hov > 0.5 { Sense::click() } else { Sense::hover() });
+            // se pinta pegada a la miniatura (que sube 2 px al pasar)
+            let xc = vr.right_top() + vec2(-12.0, 12.0);
             let xh = anim_bool(&ctx, id.with("xh"), xb.hovered(), (0.25, Curve::Ease), (0.25, Curve::Ease));
             if hov > 0.01 {
-                p.circle_filled(xr.center(), 10.0 + 1.0 * xh, t.ink.gamma_multiply(hov * (0.85 + 0.15 * xh) * a));
-                let c = xr.center();
+                p.circle_filled(xc, 10.0 + 1.0 * xh, t.ink.gamma_multiply(hov * (0.85 + 0.15 * xh) * a));
+                let c = xc;
                 let d = 3.5;
                 let st = Stroke::new(1.6, t.tray.gamma_multiply(hov * a));
                 p.line_segment([c - vec2(d, d), c + vec2(d, d)], st);
                 p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], st);
             }
+            let over_x = xb.hovered();
             if xb.on_hover_text("Quitar").clicked() {
                 remove = Some(i);
             } else if resp.clicked() {
                 select = Some(i);
             }
-            if resp.hovered() {
+            if alive && (resp.hovered() || over_x) {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }

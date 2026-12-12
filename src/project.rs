@@ -64,11 +64,13 @@ pub struct ExportPrefs {
     pub scale: usize,
     pub transparent: bool,
     pub crop: bool,
+    /// segundos del MP4
+    pub video_secs: u32,
 }
 
 impl Default for ExportPrefs {
     fn default() -> Self {
-        Self { format: 1, scale: 0, transparent: true, crop: true }
+        Self { format: 1, scale: 0, transparent: true, crop: true, video_secs: 6 }
     }
 }
 

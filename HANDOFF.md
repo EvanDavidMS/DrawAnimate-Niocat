@@ -1,7 +1,7 @@
 # DrawAnimate-Niocat — HANDOFF
 
-> **Lee esto completo antes de tocar el código.** Última actualización: 2026-12-07.
-> Versión publicada: **v0.2.0** (11 dic: Referencia, Exportar, Guardar/Abrir, paneles nuevos) · repo **público** <https://github.com/EvanDavidMS/DrawAnimate-Niocat>
+> **Lee esto completo antes de tocar el código.** Última actualización: 2026-12-12.
+> Versión publicada: **v0.3.0** (12 dic: MP4 con duración, hasta 12 frames, arreglo de la × de referencias) · repo **público** <https://github.com/EvanDavidMS/DrawAnimate-Niocat>
 > · descarga: <https://github.com/EvanDavidMS/DrawAnimate-Niocat/releases/latest>
 
 App de escritorio (Windows) en Rust para dibujar con **trazos que tiemblan** ("boiling lines",
@@ -90,12 +90,48 @@ Panel: miniaturas (clic = cuál se ve, cruce suave; × quita; + añade), ojo, Op
 (arrastrar la referencia en el lienzo; "Listo" para salir; B/E/H también salen) y Centrar. `grow()` anima la altura
 de la sección. Estado NO se guarda aún (entrará en el `.dan` de Guardar/Abrir).
 
-## Siguiente sesión (acordado con Evan: "las demás cosas las mejoramos en la siguiente sesión")
-1. ~~Referencia~~ (hecha).
-2. ~~Exportar~~ (hecho).
-3. ~~Guardar/Abrir~~ (hecho). Pendiente opcional: asociar `.dan` a la app en Windows (doble clic).
-4. Después: relleno, cuentagotas, deshacer que sobreviva a cambios de capas (hoy borrar/subir capa limpia el
-   historial), recordar tema y ventana entre sesiones.
+**MP4 y más frames (hecho 12 dic, publicado en v0.3.0):**
+- Exportar → **MP4** (5.º formato). H.264 con `openh264` (feature por defecto `source`: compila el C++ de Cisco
+  dentro del .exe, no hace falta ffmpeg ni DLL) + contenedor con el crate `mp4` (`export::write_mp4`). El flujo
+  Annex B se parte en NAL (`split_nals`): SPS/PPS van al `avcC`, el resto con prefijo de longitud. Siempre fondo
+  blanco (MP4 no tiene alfa), lados redondeados a par (relleno blanco). **Duración elegible** (solo con MP4 aparece
+  "Duración": 2/4/6/8/10 s, `export::VIDEO_SECS`, por defecto 6, se guarda en el `.dan` como `export.video_secs`):
+  el bucle se repite vueltas completas (`video_loops`, redondea hacia arriba para que el final empalme) y debajo
+  se ve lo que dura de verdad ("2,1 s · el bucle se repite 7 veces"). Motivo (Evan): el GIF por WhatsApp Web
+  llega como imagen quieta; con MP4 sí funciona, pero 1 s era muy corto. Sale Constrained Baseline yuv420p (lo abre todo: Windows, WhatsApp…).
+  Prueba en `writes_every_format` (60 muestras, 250×250); `DRAWANIMATE_KEEP=1` deja los archivos en %TEMP% para
+  revisarlos con `ffprobe`. El panel Exportar pasó a 380 px de ancho por el 5.º segmento.
+- **Frames de temblor: máximo 12** (antes 6; constante `MAX_FRAMES` en `main.rs`). Barra inferior: botones **− / +**
+  a los lados de los puntos para quitar/agregar frames a la capa activa; la fila de puntos crece/encoge animada.
+  El slider "Variantes" del panel Temblor también llega a 12. Los `.dan` viejos se abren igual.
+
+**Arreglo (12 dic):** la × de las miniaturas de referencia parpadeaba y no dejaba quitar: la × solo aceptaba clic con
+el hover de la miniatura, pero al estar encima de la × la miniatura perdía el hover. Ahora la × se registra antes y
+su hover cuenta como hover de la miniatura (`ref_thumbs` en `panels.rs`). Ojo con ese patrón en otros botones.
+
+## Siguiente sesión (ideas de Evan, 12 dic)
+1. **Animar partes del dibujo (lo principal).** Hoy solo existe el temblor. Evan quiere poder, por ejemplo,
+   dibujar un brazo y **rotarlo o moverlo** con movimientos suaves. Propuesta:
+   - Cada capa (o un grupo de trazos seleccionados) tiene una **transformación**: posición, rotación y escala,
+     con un **punto de pivote** que se coloca a mano (el hombro, para un brazo).
+   - **Fotogramas clave** en una línea de tiempo abajo (reemplaza/amplía la barra de frames): pones la pose en
+     el tiempo 0, mueves el cursor de tiempo, rotas el brazo → se crea otra clave; la app interpola entre claves
+     con curvas suaves (ease in/out, rebote — reutilizar `anim::Curve`).
+   - Opción "ida y vuelta" (ping-pong) y bucle, para que quede perfecto en PNGTuber.
+   - El temblor sigue encima de la animación. Exportar tiene que usar la duración de la línea de tiempo
+     (mcm con el bucle del temblor) en vez de solo `export::timing`.
+   - Guardar claves y pivotes en el `.dan` (subir `version` a 2 y leer los de versión 1).
+2. **Ctrl + rueda del ratón = tamaño del pincel** (y del borrador), con el círculo del cursor creciendo suave.
+   La rueda sola sigue siendo zoom.
+3. **Alt + clic = cuentagotas**: toma el color del píxel bajo el cursor — de la imagen de referencia o de los
+   trazos. Mientras se mantiene Alt el cursor cambia a gotero y muestra una muestra del color.
+4. Ideas extra (propuestas por Claude, elegir con Evan):
+   - **Papel cebolla**: ver tenue el frame/pose anterior y siguiente mientras se anima.
+   - **Herramienta de selección** (lazo) para mover/rotar/escalar trazos ya hechos sin tener que redibujarlos.
+   - **Formas rápidas**: línea recta con Shift, círculo/rectángulo.
+   - **Relleno** de áreas cerradas (pendiente desde antes) y estabilizador de trazo (suaviza el pulso del ratón).
+   - **Exportar con audio / sincronizar boca** para PNGTuber (frame "boca abierta" vs "cerrada").
+   - Recordar tema y tamaño de ventana entre sesiones; asociar `.dan` a la app (doble clic).
 Cada cambio publicado → `.\publicar.ps1 0.x.y` y las copias instaladas se actualizan solas.
 
 **Rendimiento (11 dic):** la app NO repinta a 60 fps fijo: al final de `ui()` pide el siguiente repintado justo
