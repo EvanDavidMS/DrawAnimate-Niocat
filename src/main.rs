@@ -3,6 +3,7 @@
 mod anim;
 mod export;
 mod icons;
+mod panels;
 mod project;
 mod reference;
 mod theme;
@@ -17,10 +18,12 @@ use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, UiBuilder, Vec2, pos2
 use anim::{Curve, anim, anim_bool, glide, since};
 use icons::{Icon, icon};
 use theme::{PAPER, Tok, medium, regular, semi};
-use widgets::{Kind, paint_swap, pill, pill_sized, round_icon, section, segmented, slider, theme_switch, vdivider};
+use widgets::{Kind, paint_swap, pill, round_icon, section, segmented, theme_switch, vdivider};
 
-const CANVAS_W: f32 = 1000.0;
-const CANVAS_H: f32 = 1000.0;
+/// Tamaño del lienzo al empezar (se puede cambiar en Lienzo).
+const CANVAS_DEFAULT: Vec2 = vec2(1000.0, 1000.0);
+const CANVAS_MIN: f32 = 100.0;
+const CANVAS_MAX: f32 = 4000.0;
 
 /// Colores del pincel: son contenido del dibujo (no de la interfaz), por eso sí hay color.
 const PALETTE: [Color32; 16] = [
@@ -124,10 +127,14 @@ struct RefImage {
     dying: Option<f64>,
 }
 
+/// Pasos de deshacer. Las capas se nombran por `uid` (no por posición), así reordenar o
+/// borrar capas no rompe el historial; si la capa ya no existe, ese paso no hace nada.
 enum Action {
-    Added { layer: usize, stroke: StrokeData },
-    Erased { layer: usize, strokes: Vec<(usize, StrokeData)> },
-    Cleared { strokes: Vec<Vec<StrokeData>> },
+    Added { layer: u64, stroke: StrokeData },
+    Erased { layer: u64, strokes: Vec<(usize, StrokeData)> },
+    Cleared { strokes: Vec<(u64, Vec<StrokeData>)> },
+    /// cambio de tamaño del lienzo (el dibujo se recentra)
+    Resized { from: Vec2, to: Vec2 },
 }
 
 const PRESETS: [(&str, f32, f32); 3] = [("Suave", 1.0, 8.0), ("Normal", 2.0, 10.0), ("Loco", 4.5, 14.0)];
@@ -162,7 +169,16 @@ struct App {
     last_dark_t: f32,
     more_colors: bool,
     more_colors_h: f32,
-    renaming: Option<u64>,
+    rename: Option<panels::Rename>,
+    layer_drag: Option<panels::LayerDrag>,
+    flyout: Option<panels::Flyout>,
+    flyout_shown: Option<panels::Flyout>,
+    rail_rects: Vec<Rect>,
+    dock_swatch: Rect,
+    canvas_area: Rect,
+    canvas_size: Vec2,
+    canvas_pending: Vec2,
+    refit: bool,
     soon: Vec<(&'static str, &'static str, f64)>,
     refs: Vec<RefImage>,
     ref_current: usize,
@@ -244,7 +260,16 @@ impl App {
             last_dark_t: 0.0,
             more_colors: false,
             more_colors_h: 0.0,
-            renaming: None,
+            rename: None,
+            layer_drag: None,
+            flyout: None,
+            flyout_shown: None,
+            rail_rects: Vec::new(),
+            dock_swatch: Rect::NOTHING,
+            canvas_area: Rect::NOTHING,
+            canvas_size: CANVAS_DEFAULT,
+            canvas_pending: CANVAS_DEFAULT,
+            refit: false,
             soon: Vec::new(),
             refs: Vec::new(),
             ref_current: 0,
@@ -306,6 +331,8 @@ impl App {
             r.uid.hash(&mut h);
         }
         self.ref_visible.hash(&mut h);
+        self.canvas_size.x.to_bits().hash(&mut h);
+        self.canvas_size.y.to_bits().hash(&mut h);
         for v in [self.ref_opacity, self.ref_scale, self.ref_offset.x, self.ref_offset.y] {
             v.to_bits().hash(&mut h);
         }
@@ -360,6 +387,7 @@ impl App {
                 transparent: self.export_transparent,
                 crop: self.export_crop,
             },
+            [self.canvas_size.x, self.canvas_size.y],
         )
     }
 
@@ -452,12 +480,16 @@ impl App {
         self.export_scale = f.export.scale.min(2);
         self.export_transparent = f.export.transparent;
         self.export_crop = f.export.crop;
+        self.canvas_size = vec2(f.canvas[0].clamp(CANVAS_MIN, CANVAS_MAX), f.canvas[1].clamp(CANVAS_MIN, CANVAS_MAX));
+        self.canvas_pending = self.canvas_size;
+        self.refit = true;
 
         self.current = None;
         self.erasing.clear();
         self.undo.clear();
         self.redo.clear();
-        self.renaming = None;
+        self.rename = None;
+        self.layer_drag = None;
         self.file_path = Some(path);
         self.saved_sig = self.signature();
     }
@@ -609,56 +641,123 @@ impl App {
         }
     }
 
-    fn do_undo(&mut self) {
-        if let Some(a) = self.undo.pop() {
-            match &a {
-                Action::Added { layer, .. } => {
-                    self.layers[*layer].strokes.pop();
-                }
-                Action::Erased { layer, strokes } => {
-                    for (idx, s) in strokes.iter().rev() {
-                        let v = &mut self.layers[*layer].strokes;
-                        let i = (*idx).min(v.len());
-                        v.insert(i, s.clone());
-                    }
-                }
-                Action::Cleared { strokes } => {
-                    for (l, s) in self.layers.iter_mut().zip(strokes.iter()) {
-                        l.strokes = s.clone();
-                    }
+    fn layer_idx(&self, uid: u64) -> Option<usize> {
+        self.layers.iter().position(|l| l.uid == uid)
+    }
+
+    /// Mueve todo el dibujo (al cambiar el tamaño del lienzo se recentra).
+    fn shift_all(&mut self, d: Vec2) {
+        for l in &mut self.layers {
+            for st in &mut l.strokes {
+                for p in &mut st.points {
+                    *p += d;
                 }
             }
-            self.redo.push(a);
+        }
+        for a in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            match a {
+                Action::Added { stroke, .. } => stroke.points.iter_mut().for_each(|p| *p += d),
+                Action::Erased { strokes, .. } => {
+                    strokes.iter_mut().for_each(|(_, st)| st.points.iter_mut().for_each(|p| *p += d))
+                }
+                Action::Cleared { strokes } => strokes
+                    .iter_mut()
+                    .for_each(|(_, v)| v.iter_mut().for_each(|st| st.points.iter_mut().for_each(|p| *p += d))),
+                Action::Resized { .. } => {}
+            }
         }
     }
 
-    fn do_redo(&mut self) {
-        if let Some(a) = self.redo.pop() {
-            match &a {
-                Action::Added { layer, stroke } => {
-                    self.layers[*layer].strokes.push(stroke.clone());
+    fn apply_resize(&mut self, to: Vec2) {
+        let d = (to - self.canvas_size) * 0.5;
+        self.canvas_size = to;
+        self.shift_all(d);
+    }
+
+    /// Cambia el tamaño del lienzo (se puede deshacer).
+    fn resize_canvas(&mut self, to: Vec2) {
+        let to = vec2(to.x.clamp(CANVAS_MIN, CANVAS_MAX).round(), to.y.clamp(CANVAS_MIN, CANVAS_MAX).round());
+        if to == self.canvas_size {
+            return;
+        }
+        let from = self.canvas_size;
+        self.apply_resize(to);
+        self.undo.push(Action::Resized { from, to });
+        self.redo.clear();
+        self.refit = true;
+    }
+
+    fn do_undo(&mut self) {
+        let Some(a) = self.undo.pop() else { return };
+        match &a {
+            Action::Added { layer, .. } => {
+                if let Some(i) = self.layer_idx(*layer) {
+                    self.layers[i].strokes.pop();
                 }
-                Action::Erased { layer, strokes } => {
+            }
+            Action::Erased { layer, strokes } => {
+                if let Some(li) = self.layer_idx(*layer) {
+                    for (idx, st) in strokes.iter().rev() {
+                        let v = &mut self.layers[li].strokes;
+                        let i = (*idx).min(v.len());
+                        v.insert(i, st.clone());
+                    }
+                }
+            }
+            Action::Cleared { strokes } => {
+                for (uid, v) in strokes {
+                    if let Some(i) = self.layer_idx(*uid) {
+                        self.layers[i].strokes = v.clone();
+                    }
+                }
+            }
+            Action::Resized { from, .. } => {
+                // el historial se desplaza dentro de apply_resize: sacar `a` antes evita moverla dos veces
+                let from = *from;
+                self.apply_resize(from);
+                self.refit = true;
+            }
+        }
+        self.redo.push(a);
+    }
+
+    fn do_redo(&mut self) {
+        let Some(a) = self.redo.pop() else { return };
+        match &a {
+            Action::Added { layer, stroke } => {
+                if let Some(i) = self.layer_idx(*layer) {
+                    self.layers[i].strokes.push(stroke.clone());
+                }
+            }
+            Action::Erased { layer, strokes } => {
+                if let Some(li) = self.layer_idx(*layer) {
                     for (idx, _) in strokes.iter() {
-                        let v = &mut self.layers[*layer].strokes;
+                        let v = &mut self.layers[li].strokes;
                         if *idx < v.len() {
                             v.remove(*idx);
                         }
                     }
                 }
-                Action::Cleared { .. } => {
-                    for l in &mut self.layers {
-                        l.strokes.clear();
+            }
+            Action::Cleared { strokes } => {
+                for (uid, _) in strokes {
+                    if let Some(i) = self.layer_idx(*uid) {
+                        self.layers[i].strokes.clear();
                     }
                 }
             }
-            self.undo.push(a);
+            Action::Resized { to, .. } => {
+                let to = *to;
+                self.apply_resize(to);
+                self.refit = true;
+            }
         }
+        self.undo.push(a);
     }
 
     fn clear_all(&mut self) {
-        let snapshot: Vec<Vec<StrokeData>> = self.layers.iter().map(|l| l.strokes.clone()).collect();
-        if snapshot.iter().all(|s| s.is_empty()) {
+        let snapshot: Vec<(u64, Vec<StrokeData>)> = self.layers.iter().map(|l| (l.uid, l.strokes.clone())).collect();
+        if snapshot.iter().all(|(_, s)| s.is_empty()) {
             return;
         }
         for l in &mut self.layers {
@@ -768,7 +867,7 @@ impl eframe::App for App {
 
         // atajos (no mientras se escribe un nombre)
         let mut file_cmd = None;
-        if !ctx.egui_wants_keyboard_input() {
+        if !ctx.egui_wants_keyboard_input() && self.rename.is_none() {
             ctx.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S) {
                     file_cmd = Some(2);
@@ -806,6 +905,9 @@ impl eframe::App for App {
             Some(2) => self.save(&ctx, true),
             _ => {}
         }
+        if self.flyout != Some(panels::Flyout::Canvas) {
+            self.canvas_pending = self.canvas_size;
+        }
         self.poll_refs(&ctx, now);
         self.poll_project(&ctx, now);
         self.guard_close(&ctx, now);
@@ -813,12 +915,16 @@ impl eframe::App for App {
 
         self.top_bar(ui, &t, now, intro(0.0));
         self.tool_dock(ui, &t, intro(0.08));
-        self.right_panel(ui, &t, now, intro(0.16));
+        self.layers_panel(ui, &t, now, intro(0.16));
+        self.rail(ui, &t, intro(0.2));
         self.canvas(ui, &t, now, intro(0.24));
 
         self.poll_export(now);
         self.export_popover(&ctx, &t, now);
         self.update_notice(&ctx, &t, now);
+        self.flyout_panel(&ctx, &t, now);
+        self.ref_focus(&ctx, &t);
+        self.rename_modal(&ctx, &t);
         self.close_notice(&ctx, &t, now);
         self.toast_notice(&ctx, &t, now);
 
@@ -830,8 +936,6 @@ impl eframe::App for App {
                 if self.active > i || self.active >= self.layers.len() {
                     self.active = self.active.saturating_sub(1);
                 }
-                self.undo.clear();
-                self.redo.clear();
             } else {
                 i += 1;
             }
@@ -1196,7 +1300,12 @@ impl App {
                     ui.add_space(6.0);
 
                     // color y grosor actuales
-                    let (r, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+                    let (r, sresp) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::click());
+                    self.dock_swatch = r;
+                    if sresp.on_hover_text("Color y grosor").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.flyout =
+                            if self.flyout == Some(panels::Flyout::Brush) { None } else { Some(panels::Flyout::Brush) };
+                    }
                     let c = r.center();
                     ui.painter().circle_filled(c, 19.0, t.fill);
                     let dot = (self.width * 0.5).clamp(2.0, 15.0);
@@ -1207,549 +1316,6 @@ impl App {
                     ui.painter().text(r2.center(), Align2::CENTER_CENTER, format!("{:.0} px", self.width), regular(11.5), t.mut_);
                 });
             });
-    }
-
-    fn right_panel(&mut self, root: &mut egui::Ui, t: &Tok, now: f64, intro: f32) {
-        egui::Panel::right("props")
-            .show_separator_line(false)
-            .exact_size(362.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin { left: 8, right: 22, top: 8, bottom: 22 }))
-            .show(root, |ui| {
-                ui.multiply_opacity(intro);
-                let h = ui.available_height();
-                tray_frame(t, 30, egui::Margin { left: 22, right: 14, top: 22, bottom: 22 }).show(ui, |ui| {
-                    ui.set_min_height(h - 44.0);
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() - 8.0);
-                        self.brush_section(ui, t);
-                        ui.add_space(18.0);
-                        self.wiggle_section(ui, t);
-                        ui.add_space(18.0);
-                        self.layers_section(ui, t, now);
-                        ui.add_space(18.0);
-                        self.reference_section(ui, t, now);
-                        ui.add_space(18.0);
-                        self.canvas_section(ui, t);
-                    });
-                });
-            });
-    }
-
-    fn brush_section(&mut self, ui: &mut egui::Ui, t: &Tok) {
-        section(ui, t, "Pincel", "Color y grosor del trazo");
-        let ctx = ui.ctx().clone();
-        let cols = 8;
-        let cell = (ui.available_width() / cols as f32).floor();
-        for row in PALETTE.chunks(cols) {
-            let (rr, _) = ui.allocate_exact_size(vec2(cell * cols as f32, cell), Sense::hover());
-            for (i, c) in row.iter().enumerate() {
-                let center = pos2(rr.left() + cell * (i as f32 + 0.5), rr.center().y);
-                let r = Rect::from_center_size(center, vec2(cell, cell));
-                let id = Id::unique(("sw", c.to_array()));
-                let resp = ui.interact(r, id, Sense::click());
-                let sel = *c == self.color;
-                let hov = anim_bool(&ctx, id.with("h"), resp.hovered(), (0.45, Curve::Bounce), (0.3, Curve::Ease));
-                let s = anim_bool(&ctx, id.with("s"), sel, (0.5, Curve::Bounce), (0.3, Curve::Ease));
-                let rad = 11.0 + 1.5 * hov - 1.5 * s;
-                let p = ui.painter();
-                if s > 0.01 {
-                    p.circle_stroke(center, 11.0 + 3.0 * s, Stroke::new(2.0, t.ink.gamma_multiply(s.clamp(0.0, 1.0))));
-                }
-                p.circle_filled(center, rad, *c);
-                p.circle_stroke(center, rad, Stroke::new(1.0, t.ink.gamma_multiply(0.18)));
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.color = *c;
-                }
-            }
-        }
-        ui.add_space(4.0);
-
-        // más colores: se despliega (alto animado) en vez de abrir una ventana
-        let label = if self.more_colors { "Ocultar" } else { "Más colores" };
-        let mut toggle = false;
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(22.0, 40.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 10.0, self.color);
-            ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.0, t.ink.gamma_multiply(0.25)));
-            let hex = format!("#{:02X}{:02X}{:02X}", self.color.r(), self.color.g(), self.color.b());
-            let (hr, _) = ui.allocate_exact_size(vec2(70.0, 40.0), Sense::hover());
-            paint_swap(ui, ui.painter(), Id::unique("hex"), &hex, hr.left_center(), Align2::LEFT_CENTER, medium(13.0), t.mut_);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pill(ui, t, Id::unique("more-colors"), None, label, Kind::Soft, true).clicked() {
-                    toggle = true;
-                }
-            });
-        });
-        if toggle {
-            self.more_colors = !self.more_colors;
-        }
-        let target = if self.more_colors { self.more_colors_h.max(1.0) } else { 0.0 };
-        let curve = if self.more_colors { (0.6, Curve::Height) } else { (0.45, Curve::InOut) };
-        let hh = anim(&ctx, Id::unique("more-h"), target, curve.0, curve.1);
-        let fade = anim_bool(&ctx, Id::unique("more-f"), self.more_colors, (0.45, Curve::Content), (0.2, Curve::EaseIn));
-        if self.more_colors || hh > 0.5 {
-            let w = ui.available_width();
-            let top = ui.cursor().min;
-            let clip = Rect::from_min_size(top, vec2(w, hh.max(0.0)));
-            let inner = ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(top, vec2(w, 400.0))), |ui| {
-                ui.set_clip_rect(clip.intersect(ui.clip_rect()));
-                ui.multiply_opacity(fade);
-                ui.add_space(6.0);
-                ui.spacing_mut().slider_width = w - 40.0;
-                egui::widgets::color_picker::color_picker_color32(ui, &mut self.color, egui::color_picker::Alpha::Opaque);
-                ui.add_space(4.0);
-            });
-            self.more_colors_h = inner.response.rect.height();
-            ui.allocate_exact_size(vec2(w, hh.max(0.0)), Sense::hover());
-        }
-
-        ui.add_space(6.0);
-        slider(ui, t, Id::unique("sl-width"), "Grosor", &mut self.width, 1.0..=60.0, 1.0, |v| format!("{v:.0} px"));
-    }
-
-    fn wiggle_section(&mut self, ui: &mut egui::Ui, t: &Tok) {
-        let name = self.layers[self.active].name.clone();
-        section(ui, t, "Temblor", &format!("Se aplica a la capa «{name}»"));
-        let layer = &mut self.layers[self.active];
-        let current = PRESETS
-            .iter()
-            .position(|(_, a, f)| (layer.wiggle_amount - a).abs() < 0.05 && (layer.wiggle_fps - f).abs() < 0.05);
-        let names: Vec<&str> = PRESETS.iter().map(|p| p.0).collect();
-        if let Some(i) = segmented(ui, t, Id::unique("presets"), &names, current) {
-            layer.wiggle_amount = PRESETS[i].1;
-            layer.wiggle_fps = PRESETS[i].2;
-        }
-        ui.add_space(8.0);
-        slider(ui, t, Id::unique("sl-amt"), "Intensidad", &mut layer.wiggle_amount, 0.0..=8.0, 0.1, |v| format!("{v:.1} px"));
-        ui.add_space(4.0);
-        slider(ui, t, Id::unique("sl-fps"), "Velocidad", &mut layer.wiggle_fps, 2.0..=24.0, 1.0, |v| format!("{v:.0} fps"));
-        ui.add_space(4.0);
-        slider(ui, t, Id::unique("sl-var"), "Variantes", &mut layer.wiggle_variants, 2.0..=6.0, 1.0, |v| format!("{v:.0} frames"));
-    }
-
-    fn layers_section(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
-        let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - 48.0);
-                section(ui, t, "Capas", "Doble clic en el nombre para cambiarlo");
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if pill_sized(ui, t, Id::unique("add-layer"), Icon::Plus, 38.0, true, Kind::Soft)
-                    .on_hover_text("Nueva capa")
-                    .clicked()
-                {
-                    let n = self.layers.len() + 1;
-                    let uid = self.next_uid;
-                    self.next_uid += 1;
-                    self.layers.push(Layer::new(uid, &format!("Capa {n}"), now));
-                    self.active = self.layers.len() - 1;
-                }
-            });
-        });
-
-        const ROW: f32 = 50.0;
-        const GAP: f32 = 6.0;
-        // alto de cada fila (nace desplegándose, se va plegándose)
-        let heights: Vec<f32> = self
-            .layers
-            .iter()
-            .map(|l| {
-                let born = since(&ctx, l.born, 0.0, 0.6, Curve::Height);
-                let gone = l.dying.map_or(0.0, |d| since(&ctx, d, 0.25, 0.5, Curve::InOut));
-                born * (1.0 - gone)
-            })
-            .collect();
-        let total: f32 = heights.iter().map(|h| h * (ROW + GAP)).sum();
-        let w = ui.available_width();
-        let (area, _) = ui.allocate_exact_size(vec2(w, total), Sense::hover());
-
-        let mut y_acc = 0.0;
-        let mut toggle_vis = None;
-        let mut select = None;
-        let mut delete = None;
-        let mut move_up = None;
-        let mut start_rename = None;
-        let n = self.layers.len();
-        let live = self.live_layers();
-        for i in (0..n).rev() {
-            let l = &self.layers[i];
-            let uid = l.uid;
-            let id = Id::unique(("layer", uid));
-            let y = anim(&ctx, id.with("y"), y_acc, 0.5, Curve::BounceSoft);
-            let hf = heights[i];
-            y_acc += hf * (ROW + GAP);
-            if hf <= 0.01 {
-                continue;
-            }
-            let row = Rect::from_min_size(pos2(area.left(), area.top() + y), vec2(w, ROW * hf));
-            let fade_in = since(&ctx, l.born, 0.2, 0.45, Curve::Content);
-            let fade_out = l.dying.map_or(1.0, |d| 1.0 - since(&ctx, d, 0.0, 0.25, Curve::EaseIn));
-            let alpha = fade_in * fade_out;
-            let alive = l.dying.is_none();
-
-            let resp = ui.interact(row, id, if alive { Sense::click() } else { Sense::hover() });
-            let sel = i == self.active && alive;
-            let s = anim_bool(&ctx, id.with("s"), sel, (0.4, Curve::Ease), (0.4, Curve::Ease));
-            let over = resp.contains_pointer();
-            let hov = anim_bool(&ctx, id.with("h"), over, (0.3, Curve::Ease), (0.3, Curve::Ease));
-            let p = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
-            let bg = t.fill.gamma_multiply(hov * (1.0 - s)).lerp_to_gamma(t.ink, s);
-            p.rect_filled(row, 18.0, bg.gamma_multiply(fade_out));
-            let fg = t.ink.lerp_to_gamma(t.tray, s).gamma_multiply(alpha);
-            let fg_mut = t.mut_.lerp_to_gamma(t.tray.gamma_multiply(0.65), s).gamma_multiply(alpha);
-            let cy = row.top() + ROW * 0.5;
-
-            // ojo
-            let eye_r = Rect::from_center_size(pos2(row.left() + 26.0, cy), vec2(34.0, 34.0));
-            let eye = ui.interact(eye_r, id.with("eye"), Sense::click());
-            let vis_t = anim_bool(&ctx, id.with("vis"), l.visible, (0.3, Curve::Ease), (0.3, Curve::Ease));
-            let eh = anim_bool(&ctx, id.with("eh"), eye.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
-            p.circle_filled(eye_r.center(), 16.0, fg.gamma_multiply(0.12 * eh));
-            icon(&p, Icon::Eye, eye_r.center(), 18.0, fg.gamma_multiply(vis_t));
-            icon(&p, Icon::EyeOff, eye_r.center(), 18.0, fg_mut.gamma_multiply(1.0 - vis_t));
-            if eye.on_hover_text("Mostrar / ocultar").clicked() && alive {
-                toggle_vis = Some(i);
-            }
-
-            // acciones que aparecen al pasar (o fijas en la seleccionada)
-            let act = anim_bool(&ctx, id.with("act"), over || sel, (0.35, Curve::Content), (0.25, Curve::EaseIn));
-
-            // nombre (o campo para renombrar)
-            let name_r = Rect::from_min_max(pos2(row.left() + 48.0, cy - 14.0), pos2(row.right() - 96.0, cy + 14.0));
-            if self.renaming == Some(uid) {
-                let mut name = self.layers[i].name.clone();
-                let te = ui.put(
-                    name_r,
-                    egui::TextEdit::singleline(&mut name)
-                        .font(medium(14.0))
-                        .text_color(t.ink.lerp_to_gamma(t.tray, s))
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::ZERO),
-                );
-                if !te.lost_focus() {
-                    te.request_focus();
-                }
-                self.layers[i].name = name;
-                if te.lost_focus() {
-                    self.renaming = None;
-                }
-            } else {
-                let l = &self.layers[i];
-                let name_alpha = if l.visible { 1.0 } else { 0.55 };
-                p.text(name_r.left_center(), Align2::LEFT_CENTER, &l.name, medium(14.0), fg.gamma_multiply(name_alpha));
-                // número de trazos: se corre a la izquierda cuando aparecen las acciones
-                p.text(
-                    pos2(row.right() - 22.0 - 70.0 * act, cy),
-                    Align2::RIGHT_CENTER,
-                    format!("{}", l.strokes.len()),
-                    regular(12.0),
-                    fg_mut,
-                );
-            }
-
-            let up_r = Rect::from_center_size(pos2(row.right() - 62.0, cy), vec2(32.0, 32.0));
-            let del_r = Rect::from_center_size(pos2(row.right() - 26.0, cy), vec2(32.0, 32.0));
-            let can_up = i + 1 < n && alive;
-            let can_del = live > 1 && alive;
-            for (r, ic, ok, which) in [(up_r, Icon::Up, can_up, 0), (del_r, Icon::Trash, can_del, 1)] {
-                let b = ui.interact(r, id.with(("btn", which)), if ok && act > 0.5 { Sense::click() } else { Sense::hover() });
-                let bh = anim_bool(&ctx, id.with(("bh", which)), b.hovered() && ok, (0.3, Curve::Ease), (0.3, Curve::Ease));
-                let rc = r.center() + vec2(6.0 * (1.0 - act), 0.0);
-                p.circle_filled(rc, 15.0, fg.gamma_multiply(0.12 * bh * act));
-                icon(&p, ic, rc, 16.0, fg.gamma_multiply(act * if ok { 1.0 } else { 0.3 }));
-                let tip = if which == 0 { "Subir capa" } else { "Borrar capa" };
-                if b.on_hover_text(tip).clicked() && ok {
-                    if which == 0 {
-                        move_up = Some(i);
-                    } else {
-                        delete = Some(i);
-                    }
-                }
-            }
-
-            if resp.double_clicked() && alive {
-                start_rename = Some(uid);
-            } else if resp.clicked() && alive {
-                select = Some(i);
-            }
-            if resp.hovered() && alive {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-        }
-
-        if let Some(i) = toggle_vis {
-            self.layers[i].visible = !self.layers[i].visible;
-        }
-        if let Some(i) = select {
-            self.active = i;
-        }
-        if let Some(uid) = start_rename {
-            self.renaming = Some(uid);
-            if let Some(i) = self.layers.iter().position(|l| l.uid == uid) {
-                self.active = i;
-            }
-        }
-        if let Some(i) = move_up {
-            // salta capas que se están yendo
-            if let Some(j) = (i + 1..self.layers.len()).find(|&j| self.layers[j].dying.is_none()) {
-                self.layers.swap(i, j);
-                if self.active == i {
-                    self.active = j;
-                } else if self.active == j {
-                    self.active = i;
-                }
-                self.undo.clear();
-                self.redo.clear();
-            }
-        }
-        if let Some(i) = delete {
-            self.layers[i].dying = Some(now);
-            if self.active == i {
-                let pick = (0..self.layers.len())
-                    .filter(|&j| j != i && self.layers[j].dying.is_none())
-                    .min_by_key(|&j| (j as i64 - i as i64).abs());
-                if let Some(j) = pick {
-                    self.active = j;
-                }
-            }
-        }
-
-        ui.add_space(4.0);
-        let l = &mut self.layers[self.active];
-        slider(ui, t, Id::unique("sl-op"), "Opacidad de la capa", &mut l.opacity, 0.0..=1.0, 0.01, |v| {
-            format!("{:.0}%", v * 100.0)
-        });
-    }
-
-    fn reference_section(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
-        let ctx = ui.ctx().clone();
-        let live = self.live_refs();
-        let help = match self.refs.get(self.ref_current).filter(|r| r.dying.is_none()) {
-            Some(r) => {
-                let name: String = if r.name.chars().count() > 21 {
-                    r.name.chars().take(20).collect::<String>() + "…"
-                } else {
-                    r.name.clone()
-                };
-                format!("«{name}» · no se exporta")
-            }
-            None => "Imagen para calcar · no se exporta".to_owned(),
-        };
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - 48.0);
-                section(ui, t, "Referencia", &help);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                let ic = if self.ref_visible { Icon::Eye } else { Icon::EyeOff };
-                if pill_sized(ui, t, Id::unique("ref-eye"), ic, 38.0, live > 0, Kind::Soft)
-                    .on_hover_text("Mostrar / ocultar la referencia")
-                    .clicked()
-                {
-                    self.ref_visible = !self.ref_visible;
-                }
-            });
-        });
-
-        let has = anim_bool(&ctx, Id::unique("ref-has"), live > 0, (0.45, Curve::Content), (0.3, Curve::Ease));
-        grow(ui, Id::unique("ref-grow"), |ui| {
-            if live == 0 && self.refs.is_empty() {
-                ui.multiply_opacity(1.0 - has);
-                self.ref_empty_card(ui, t);
-            } else {
-                ui.multiply_opacity(has.max(0.0));
-                self.ref_thumbs(ui, t, now);
-                ui.add_space(10.0);
-                slider(ui, t, Id::unique("sl-ref-op"), "Opacidad", &mut self.ref_opacity, 0.05..=1.0, 0.01, |v| {
-                    format!("{:.0}%", v * 100.0)
-                });
-                ui.add_space(4.0);
-                slider(ui, t, Id::unique("sl-ref-s"), "Tamaño", &mut self.ref_scale, 0.2..=3.0, 0.01, |v| {
-                    format!("{:.0}%", v * 100.0)
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (kind, l) =
-                        if self.ref_moving { (Kind::Primary, "Listo") } else { (Kind::Soft, "Mover") };
-                    if pill(ui, t, Id::unique("ref-move"), Some(Icon::Move), l, kind, live > 0)
-                        .on_hover_text("Arrastra la referencia en el lienzo")
-                        .clicked()
-                    {
-                        self.ref_moving = !self.ref_moving;
-                    }
-                    let off = self.ref_offset.length() > 0.5 || (self.ref_scale - 1.0).abs() > 0.005;
-                    if pill(ui, t, Id::unique("ref-center"), Some(Icon::Fit), "Centrar", Kind::Soft, off)
-                        .on_hover_text("Vuelve a su tamaño y posición")
-                        .clicked()
-                    {
-                        self.ref_offset = Vec2::ZERO;
-                        self.ref_scale = 1.0;
-                    }
-                });
-            }
-        });
-        if let Some((e, at)) = &self.ref_error {
-            let a = 1.0 - since(&ctx, *at + 3.0, 0.0, 0.5, Curve::EaseIn);
-            if a <= 0.0 {
-                self.ref_error = None;
-            } else {
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(format!("No se pudo abrir {e}")).font(regular(12.0)).color(t.mut_.gamma_multiply(a)));
-                ctx.request_repaint();
-            }
-        }
-    }
-
-    /// Tarjeta vacía: clic para elegir imágenes (o arrastrarlas a la ventana).
-    fn ref_empty_card(&mut self, ui: &mut egui::Ui, t: &Tok) {
-        let ctx = ui.ctx().clone();
-        let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(vec2(w, 84.0), Sense::click());
-        let hov = anim_bool(&ctx, Id::unique("ref-empty-h"), resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
-        let press = anim_bool(&ctx, Id::unique("ref-empty-p"), resp.is_pointer_button_down_on(), (0.15, Curve::Bounce), (0.45, Curve::Bounce));
-        let r2 = Rect::from_center_size(r.center(), r.size() * (1.0 - 0.02 * press));
-        let p = ui.painter();
-        p.rect_filled(r2, 20.0, t.fill.lerp_to_gamma(t.ink_on_tray(0.12), hov * 0.6));
-        icon(p, Icon::Image, pos2(r2.left() + 34.0, r2.center().y - 1.5 * hov), 22.0, t.ink);
-        let busy = self.ref_loader.busy();
-        let title = if busy { "Cargando…" } else { "Añadir imágenes" };
-        paint_swap(ui, p, Id::unique("ref-empty-t"), title, pos2(r2.left() + 62.0, r2.center().y - 9.0), Align2::LEFT_CENTER, medium(13.5), t.ink);
-        p.text(r2.left_center() + vec2(62.0, 10.0), Align2::LEFT_CENTER, "o arrástralas a la ventana", regular(12.0), t.mut_);
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            self.ref_loader.pick(&ctx);
-        }
-    }
-
-    /// Miniaturas: clic para elegir cuál se ve, × para quitarla, + para añadir más.
-    fn ref_thumbs(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
-        let ctx = ui.ctx().clone();
-        const S: f32 = 64.0;
-        const GAP: f32 = 8.0;
-        let w = ui.available_width();
-        let cols = (((w + GAP) / (S + GAP)).floor() as usize).max(1);
-        // las que se van no ocupan lugar (las demás se deslizan a su sitio)
-        let slots: Vec<Option<usize>> = {
-            let mut k = 0;
-            self.refs
-                .iter()
-                .map(|r| {
-                    if r.dying.is_none() {
-                        k += 1;
-                        Some(k - 1)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        let n_tiles = self.live_refs() + 1;
-        let rows = n_tiles.div_ceil(cols);
-        let target_h = rows as f32 * (S + GAP) - GAP;
-        let h = anim(&ctx, Id::unique("ref-thumbs-h"), target_h, 0.5, Curve::Height);
-        let (area, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        let pos_of = |k: usize| area.min + vec2((k % cols) as f32 * (S + GAP), (k / cols) as f32 * (S + GAP));
-
-        let mut select = None;
-        let mut remove = None;
-        for (i, r) in self.refs.iter().enumerate() {
-            let id = Id::unique(("ref-th", r.uid));
-            let slot = slots[i].unwrap_or(0);
-            let target = pos_of(slot);
-            let x = anim(&ctx, id.with("x"), target.x, 0.5, Curve::BounceSoft);
-            let y = anim(&ctx, id.with("y"), target.y, 0.5, Curve::BounceSoft);
-            let born = since(&ctx, r.born, 0.0, 0.5, Curve::Bounce);
-            let gone = r.dying.map_or(0.0, |d| since(&ctx, d, 0.0, 0.35, Curve::EaseIn));
-            let k = (born * (1.0 - gone)).max(0.0);
-            if k <= 0.01 {
-                continue;
-            }
-            let alive = r.dying.is_none();
-            let rect = Rect::from_min_size(pos2(x, y), vec2(S, S));
-            let resp = ui.interact(rect, id, if alive { Sense::click() } else { Sense::hover() });
-            let sel = anim_bool(&ctx, id.with("s"), alive && i == self.ref_current, (0.4, Curve::Bounce), (0.3, Curve::Ease));
-            let hov = anim_bool(&ctx, id.with("h"), alive && resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
-            let vr = Rect::from_center_size(rect.center() - vec2(0.0, 2.0 * hov), rect.size() * (0.6 + 0.4 * k));
-            let p = ui.painter().with_clip_rect(ui.clip_rect());
-            let a = k.min(1.0);
-            p.add(t.knob_shadow().as_shape(vr, 16.0));
-            p.rect_filled(vr, 16.0, PAPER.gamma_multiply(a));
-            // imagen entera dentro de la miniatura
-            let inner = vr.shrink(6.0);
-            let f = (inner.width() / r.size.x).min(inner.height() / r.size.y);
-            let ir = Rect::from_center_size(inner.center(), r.size * f);
-            egui::Image::new((r.tex.id(), ir.size()))
-                .corner_radius(6)
-                .tint(Color32::WHITE.gamma_multiply(a))
-                .paint_at(ui, ir);
-            // anillo de la seleccionada (invertido, como el resto de la interfaz)
-            if sel > 0.01 {
-                p.rect_stroke(vr.expand(1.0 + 1.5 * sel), 17.0, Stroke::new(2.5 * sel, t.ink.gamma_multiply(a)), egui::StrokeKind::Outside);
-            }
-            // botón quitar (aparece al pasar)
-            let xr = Rect::from_center_size(vr.right_top() + vec2(-12.0, 12.0), vec2(22.0, 22.0));
-            let xb = ui.interact(xr, id.with("x-btn"), if alive && hov > 0.5 { Sense::click() } else { Sense::hover() });
-            let xh = anim_bool(&ctx, id.with("xh"), xb.hovered(), (0.25, Curve::Ease), (0.25, Curve::Ease));
-            if hov > 0.01 {
-                p.circle_filled(xr.center(), 10.0 + 1.0 * xh, t.ink.gamma_multiply(hov * (0.85 + 0.15 * xh) * a));
-                let c = xr.center();
-                let d = 3.5;
-                let st = Stroke::new(1.6, t.tray.gamma_multiply(hov * a));
-                p.line_segment([c - vec2(d, d), c + vec2(d, d)], st);
-                p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], st);
-            }
-            if xb.on_hover_text("Quitar").clicked() {
-                remove = Some(i);
-            } else if resp.clicked() {
-                select = Some(i);
-            }
-            if resp.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-        }
-
-        // casilla "+" al final
-        let k_add = n_tiles - 1;
-        let target = pos_of(k_add);
-        let id = Id::unique("ref-add-tile");
-        let x = anim(&ctx, id.with("x"), target.x, 0.5, Curve::BounceSoft);
-        let y = anim(&ctx, id.with("y"), target.y, 0.5, Curve::BounceSoft);
-        let rect = Rect::from_min_size(pos2(x, y), vec2(S, S));
-        let resp = ui.interact(rect, id, Sense::click());
-        let hov = anim_bool(&ctx, id.with("h"), resp.hovered(), (0.3, Curve::Ease), (0.3, Curve::Ease));
-        let press = anim_bool(&ctx, id.with("p"), resp.is_pointer_button_down_on(), (0.15, Curve::Bounce), (0.45, Curve::Bounce));
-        let vr = Rect::from_center_size(rect.center() - vec2(0.0, 2.0 * hov * (1.0 - press)), rect.size() * (1.0 - 0.05 * press));
-        let p = ui.painter();
-        p.rect_filled(vr, 16.0, t.fill.lerp_to_gamma(t.ink_on_tray(0.12), hov * 0.6));
-        let busy = self.ref_loader.busy();
-        let spin = anim_bool(&ctx, id.with("busy"), busy, (0.3, Curve::Ease), (0.3, Curve::Ease));
-        icon(p, Icon::Plus, vr.center(), 20.0, t.ink.gamma_multiply(1.0 - spin));
-        if spin > 0.01 {
-            // tres puntos que laten mientras carga
-            for j in 0..3 {
-                let ph = ((now * 4.0) as f32 - j as f32 * 0.7).sin() * 0.5 + 0.5;
-                p.circle_filled(vr.center() + vec2((j as f32 - 1.0) * 9.0, 0.0), 2.5 + 1.0 * ph, t.ink.gamma_multiply(spin * (0.4 + 0.6 * ph)));
-            }
-            ctx.request_repaint();
-        }
-        if resp.on_hover_text("Añadir imágenes").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            self.ref_loader.pick(&ctx);
-        }
-
-        if let Some(i) = select {
-            self.ref_current = i;
-            self.ref_visible = true;
-        }
-        if let Some(i) = remove {
-            self.remove_ref(i, now);
-        }
-    }
-
-    fn canvas_section(&mut self, ui: &mut egui::Ui, t: &Tok) {
-        section(ui, t, "Lienzo", "1000 × 1000 px");
-        switch_row(ui, t, Id::unique("tr"), "Exportar sin fondo", "Ideal para PNGTuber", &mut self.export_transparent);
     }
 
     // ------------------------------------------------------------ exportar
@@ -1773,6 +1339,7 @@ impl App {
             scale: [1.0, 0.5, 0.25][self.export_scale],
             transparent: self.export_transparent,
             crop: self.export_crop,
+            canvas: self.canvas_size,
         }
     }
 
@@ -1943,12 +1510,17 @@ impl App {
                 let (area, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
 
                 // ajustar al abrir (y con el botón): anima zoom y posición
-                let fit_zoom = ((area.width() - 80.0) / CANVAS_W).min((area.height() - 140.0) / CANVAS_H).max(0.1);
+                self.canvas_area = area;
+                let cs = self.canvas_size;
+                let fit_zoom = ((area.width() - 80.0) / cs.x).min((area.height() - 140.0) / cs.y).clamp(0.05, 6.0);
                 let fit_pan = vec2(0.0, -30.0);
                 if self.fit_pending {
                     self.zoom = fit_zoom;
                     self.pan = fit_pan;
                     self.fit_pending = false;
+                }
+                if std::mem::take(&mut self.refit) {
+                    self.animate_view(fit_zoom, fit_pan, now);
                 }
                 if let Some(va) = &self.view_anim {
                     let k = since(&ctx, va.start, 0.0, 0.6, Curve::Content);
@@ -1959,8 +1531,14 @@ impl App {
                     }
                 }
 
-                // zoom con rueda hacia el cursor
-                if resp.hovered() {
+                // zoom con rueda hacia el cursor (moviendo la referencia, la rueda cambia su tamaño)
+                let moving_ref = self.ref_moving && self.live_refs() > 0;
+                if resp.hovered() && moving_ref {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll != 0.0 {
+                        self.ref_scale = (self.ref_scale * (1.0 + scroll * 0.0015)).clamp(0.2, 3.0);
+                    }
+                } else if resp.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll != 0.0 {
                         self.view_anim = None;
@@ -1991,28 +1569,34 @@ impl App {
                 }
 
                 let center = area.center() + self.pan;
-                let doc = Rect::from_center_size(center, vec2(CANVAS_W, CANVAS_H) * self.zoom);
+                // el dibujo se ubica con el tamaño real; el papel crece/encoge animado
+                // (el dibujo ya está recentrado, así que no salta)
+                let doc = Rect::from_center_size(center, cs * self.zoom);
+                let shown = vec2(
+                    glide(&ctx, Id::unique("cv-sw"), cs.x, 0.09),
+                    glide(&ctx, Id::unique("cv-sh"), cs.y, 0.09),
+                );
+                let paper = Rect::from_center_size(center, shown * self.zoom);
                 let zoom = self.zoom;
                 let to_screen = move |p: Pos2| doc.min + p.to_vec2() * zoom;
                 let to_doc = move |p: Pos2| pos2((p.x - doc.min.x) / zoom, (p.y - doc.min.y) / zoom);
 
                 // papel blanco con sombra suave
-                painter.add(t.soft_shadow(1.0).as_shape(doc, 10.0));
-                painter.rect_filled(doc, 10.0, PAPER.gamma_multiply(intro.max(0.0)));
-                painter.rect_stroke(doc, 10.0, Stroke::new(1.0, t.rule), egui::StrokeKind::Outside);
+                painter.add(t.soft_shadow(1.0).as_shape(paper, 10.0));
+                painter.rect_filled(paper, 10.0, PAPER.gamma_multiply(intro.max(0.0)));
+                painter.rect_stroke(paper, 10.0, Stroke::new(1.0, t.rule), egui::StrokeKind::Outside);
 
-                // entrada del ratón
-                let moving_ref = self.ref_moving && self.live_refs() > 0;
+                // entrada del ratón (mover la referencia va primero: manda sobre la mano)
                 let middle = resp.dragged_by(egui::PointerButton::Middle);
-                if (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary)) || middle {
-                    self.view_anim = None;
-                    self.pan += resp.drag_delta();
-                } else if self.closing.is_some() {
-                    // con el aviso de cerrar abierto no se dibuja
-                } else if moving_ref {
+                if self.closing.is_some() || self.rename.is_some() {
+                    // con un aviso o ventanita abierta no se dibuja
+                } else if moving_ref && !middle {
                     if resp.dragged_by(egui::PointerButton::Primary) {
                         self.ref_offset += resp.drag_delta() / self.zoom;
                     }
+                } else if (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary)) || middle {
+                    self.view_anim = None;
+                    self.pan += resp.drag_delta();
                 } else if let Some(mp) = resp.interact_pointer_pos() {
                     let dp = to_doc(mp);
                     match self.tool {
@@ -2055,17 +1639,17 @@ impl App {
                 if !ui.input(|i| i.pointer.primary_down()) {
                     if let Some(s) = self.current.take() {
                         self.layers[self.active].strokes.push(s.clone());
-                        self.undo.push(Action::Added { layer: self.active, stroke: s });
+                        self.undo.push(Action::Added { layer: self.layers[self.active].uid, stroke: s });
                         self.redo.clear();
                     }
                     if !self.erasing.is_empty() {
                         let strokes = std::mem::take(&mut self.erasing);
-                        self.undo.push(Action::Erased { layer: self.active, strokes });
+                        self.undo.push(Action::Erased { layer: self.layers[self.active].uid, strokes });
                         self.redo.clear();
                     }
                 }
 
-                let doc_painter = painter.with_clip_rect(doc.intersect(area));
+                let doc_painter = painter.with_clip_rect(paper.intersect(area));
 
                 // referencias (calco): debajo de los trazos; cambiar de imagen cruza suave
                 let ref_on = anim_bool(&ctx, Id::unique("ref-on"), self.ref_visible, (0.35, Curve::Ease), (0.3, Curve::Ease));
@@ -2092,7 +1676,7 @@ impl App {
                     if a < 0.003 {
                         continue;
                     }
-                    let rr = reference::fit_rect(r.size, vec2(CANVAS_W, CANVAS_H), rs, ro);
+                    let rr = reference::fit_rect(r.size, cs, rs, ro);
                     let sr = Rect::from_min_max(to_screen(rr.min), to_screen(rr.max));
                     doc_painter.image(r.tex.id(), sr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(a));
                     if i == self.ref_current {

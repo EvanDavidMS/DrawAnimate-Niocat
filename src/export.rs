@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use egui::Pos2;
 
-use super::{CANVAS_H, CANVAS_W, StrokeData, wiggle_points};
+use super::{StrokeData, wiggle_points};
 
 /// Límite de frames (bucles muy largos con fps distintos por capa).
 const MAX_FRAMES: usize = 240;
@@ -62,6 +62,8 @@ pub struct Job {
     pub scale: f32,
     pub transparent: bool,
     pub crop: bool,
+    /// tamaño del lienzo en px
+    pub canvas: egui::Vec2,
 }
 
 pub enum Msg {
@@ -196,7 +198,7 @@ fn content_bounds(job: &Job, out_fps: u32, frames: usize) -> Option<egui::Rect> 
     if !r.is_positive() {
         return None;
     }
-    let canvas = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(CANVAS_W, CANVAS_H));
+    let canvas = egui::Rect::from_min_size(Pos2::ZERO, job.canvas);
     Some(r.expand(6.0).intersect(canvas))
 }
 
@@ -269,7 +271,7 @@ fn render(job: &Job, area: egui::Rect, frame: usize, out_fps: u32) -> Result<Fra
 
 fn run(job: &Job, dest: &Path, progress: &dyn Fn(usize, usize)) -> Result<PathBuf, String> {
     let (out_fps, frames) = timing(&job.layers);
-    let canvas = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(CANVAS_W, CANVAS_H));
+    let canvas = egui::Rect::from_min_size(Pos2::ZERO, job.canvas);
     let area = if job.crop { content_bounds(job, out_fps, frames).unwrap_or(canvas) } else { canvas };
     let mut imgs = Vec::with_capacity(frames);
     for k in 0..frames {
@@ -370,7 +372,7 @@ mod tests {
 
     #[test]
     fn renders_and_crops() {
-        let job = Job { layers: vec![layer(3, 10.0)], format: Format::Apng, scale: 0.5, transparent: true, crop: true };
+        let job = Job { layers: vec![layer(3, 10.0)], format: Format::Apng, scale: 0.5, transparent: true, crop: true, canvas: egui::vec2(1000.0, 1000.0) };
         let (fps, n) = timing(&job.layers);
         let b = content_bounds(&job, fps, n).unwrap();
         assert!(b.width() < 260.0 && b.width() > 200.0);
@@ -386,7 +388,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for f in Format::ALL {
-            let job = Job { layers: vec![layer(3, 10.0)], format: f, scale: 0.25, transparent: f != Format::Gif, crop: false };
+            let job = Job { layers: vec![layer(3, 10.0)], format: f, scale: 0.25, transparent: f != Format::Gif, crop: false, canvas: egui::vec2(1000.0, 1000.0) };
             let dest = if f == Format::Sequence { dir.clone() } else { dir.join(format!("out_{}", f.label())) };
             let p = run(&job, &dest, &|_, _| {}).unwrap();
             assert!(p.exists());

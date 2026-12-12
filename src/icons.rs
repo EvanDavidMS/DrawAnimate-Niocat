@@ -25,6 +25,11 @@ pub enum Icon {
     Folder,
     Save,
     Image,
+    Down,
+    Grip,
+    Palette,
+    Wave,
+    Frame,
 }
 
 fn arc(cx: f32, cy: f32, r: f32, a0: f32, a1: f32, n: usize) -> Vec<(f32, f32)> {
@@ -147,9 +152,10 @@ pub fn icon(p: &Painter, ic: Icon, c: Pos2, size: f32, col: Color32) {
             }
         }
         Icon::Moon => {
-            let mut v = arc(12.0, 12.0, 8.5, 8.9, 261.1, 24);
-            v.extend(arc(16.5, 7.5, 7.0, 213.9, 56.1, 18));
-            closed(&v);
+            // dos curvas sueltas (unidas en las puntas con circulitos): un contorno cerrado
+            // hace picos en las puntas afiladas de la media luna
+            line(&arc(12.0, 12.0, 8.5, 8.9, 261.1, 28));
+            line(&arc(16.5, 7.5, 7.0, 213.9, 56.1, 22));
         }
         Icon::Up => {
             line(&[(12.0, 19.0), (12.0, 5.0)]);
@@ -174,6 +180,40 @@ pub fn icon(p: &Painter, ic: Icon, c: Pos2, size: f32, col: Color32) {
             closed(&[(4.0, 4.0), (17.0, 4.0), (20.0, 7.0), (20.0, 20.0), (4.0, 20.0)]);
             line(&[(8.0, 4.0), (8.0, 9.0), (15.0, 9.0), (15.0, 4.0)]);
             closed(&[(8.0, 20.0), (8.0, 14.0), (16.0, 14.0), (16.0, 20.0)]);
+        }
+        Icon::Down => {
+            line(&[(12.0, 5.0), (12.0, 19.0)]);
+            line(&[(6.0, 13.0), (12.0, 19.0), (18.0, 13.0)]);
+        }
+        Icon::Grip => {
+            for (x, y) in [(9.0, 6.0), (15.0, 6.0), (9.0, 12.0), (15.0, 12.0), (9.0, 18.0), (15.0, 18.0)] {
+                p.circle_filled(pt(x, y), 1.6 * s, col);
+            }
+        }
+        Icon::Palette => {
+            // paleta de pintor: contorno con muesca y cuatro manchas
+            let mut v = arc(12.0, 12.0, 9.0, 25.0, 330.0, 36);
+            v.push((17.5, 12.5));
+            v.push((20.2, 15.8));
+            line(&v);
+            for (x, y) in [(8.0, 9.0), (12.5, 7.0), (16.5, 8.5), (8.0, 14.5)] {
+                p.circle_filled(pt(x, y), 1.5 * s, col);
+            }
+        }
+        Icon::Wave => {
+            let v: Vec<(f32, f32)> = (0..=32)
+                .map(|i| {
+                    let x = 3.0 + 18.0 * i as f32 / 32.0;
+                    (x, 12.0 + 4.0 * ((x - 3.0) / 18.0 * std::f32::consts::TAU * 1.5).sin())
+                })
+                .collect();
+            line(&v);
+        }
+        Icon::Frame => {
+            let r = egui::Rect::from_min_max(pt(5.0, 5.0), pt(19.0, 19.0));
+            p.rect_stroke(r, 2.0 * s, st, egui::StrokeKind::Middle);
+            line(&[(2.5, 8.0), (2.5, 2.5), (8.0, 2.5)]);
+            line(&[(16.0, 21.5), (21.5, 21.5), (21.5, 16.0)]);
         }
         Icon::Image => {
             let r = egui::Rect::from_min_max(pt(3.0, 4.0), pt(21.0, 20.0));

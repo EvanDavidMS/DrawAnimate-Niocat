@@ -85,6 +85,13 @@ pub struct ProjectFile {
     pub references: Vec<RefFile>,
     #[serde(default)]
     pub export: ExportPrefs,
+    /// tamaño del lienzo (los proyectos viejos no lo tienen: 1000 × 1000)
+    #[serde(default = "default_canvas")]
+    pub canvas: [f32; 2],
+}
+
+fn default_canvas() -> [f32; 2] {
+    [1000.0, 1000.0]
 }
 
 impl ProjectFile {
@@ -94,6 +101,7 @@ impl ProjectFile {
         reference: RefSettings,
         refs: &[(String, &[u8])],
         export: ExportPrefs,
+        canvas: [f32; 2],
     ) -> Self {
         Self {
             app: APP.to_owned(),
@@ -103,6 +111,7 @@ impl ProjectFile {
             reference,
             references: refs.iter().map(|(n, b)| RefFile { name: n.clone(), data: STANDARD.encode(b) }).collect(),
             export,
+            canvas,
         }
     }
 }
@@ -278,6 +287,7 @@ mod tests {
             RefSettings { visible: true, opacity: 0.5, scale: 0.7, offset: [10.0, -5.0], current: 0 },
             &[("frame".to_owned(), &png)],
             ExportPrefs::default(),
+            [1200.0, 900.0],
         )
     }
 

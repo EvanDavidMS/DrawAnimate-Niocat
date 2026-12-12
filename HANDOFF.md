@@ -103,6 +103,23 @@ cuando cambia el frame de temblor de alguna capa visible con trazos (≈0,2 % de
 Los puntos de frames de la barra inferior están quietos (Evan: el que saltaba distraía). Cursor del pincel = solo
 la bolita (`CursorIcon::None`).
 
+**Rediseño de paneles (11 dic, pedido de Evan, estilo Photoshop)** — `src/panels.rs`:
+- Derecha: panel fijo **Capas** (todo el alto, scroll) + a su izquierda una **barra de iconos** (Pincel, Temblor,
+  Referencia, Lienzo) que abre **paneles flotantes** (`Flyout`, uno a la vez, rebote; clic fuera/Esc cierra). El
+  círculo de color del dock izquierdo también abre Pincel.
+- Capas: **arrastrar** la fila para reordenar (asa ⋮⋮, fila levantada con sombra, hueco animado, ranura más
+  cercana) + flechas subir/bajar + borrar. Nueva capa nace encima de la activa.
+- **Deshacer por `uid` de capa** (no por índice): reordenar/borrar capas ya no borra el historial.
+- Renombrar = ventanita centrada (`rename_modal`) con el resto oscurecido, texto seleccionado, Enter/Esc.
+- Mover referencia = modo enfoque (`ref_focus`): todo menos el lienzo se oscurece, aviso arriba con "Listo";
+  manda sobre la herramienta mano; la rueda cambia el tamaño de la referencia; clic fuera/Esc/Enter termina.
+- **Lienzo editable**: presets (500², 1000², 2000², 16:9, 9:16, 4:3) + sliders ancho/alto (100–4000) + Aplicar;
+  el dibujo se recentra; se puede deshacer (`Action::Resized`); se guarda en el `.dan` (`canvas`). El papel
+  crece animado (`glide`) y la vista se reajusta.
+- Miniaturas de referencia: posiciones animadas relativas a su cuadrícula (antes se quedaban atrás al hacer scroll).
+- Icono luna: dos curvas sueltas (el contorno cerrado hacía picos en modo oscuro).
+- `anim::anim_set` coloca una animación en un valor al instante.
+
 ## Diseño — estilo Niocat Components (OBLIGATORIO)
 Base: `Documents\Proyectos Web\niocat Components\HANDOFF.md` secciones 2 (estilo) y 3 (movimiento).
 - Monocromo cerámica: arena `#E7E7DD` (fondo), `#FFFFF7` (tarjetas), tinta `#1D1D1B`; oscuro `#121211`/`#1D1D1B`/`#F3F3EA`.

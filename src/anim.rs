@@ -139,6 +139,15 @@ pub fn anim(ctx: &Context, id: Id, target: f32, dur: f32, curve: Curve) -> f32 {
     v
 }
 
+/// Coloca una animación en `value` al instante (la siguiente llamada a `anim` parte de ahí).
+pub fn anim_set(ctx: &Context, id: Id, value: f32) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        let s = d.get_temp_mut_or_default::<Store>(store_id());
+        s.tracks.insert(id, Track { from: value, to: value, start: now, dur: 0.0, curve: Curve::Ease });
+    });
+}
+
 /// 0 → 1 con curva/tiempo de ida, y otra de vuelta (cada estado define su transición).
 pub fn anim_bool(
     ctx: &Context,
