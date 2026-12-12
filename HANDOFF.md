@@ -1,7 +1,7 @@
 # DrawAnimate-Niocat — HANDOFF
 
 > **Lee esto completo antes de tocar el código.** Última actualización: 2026-12-07.
-> Versión publicada: **v0.1.2** · repo **público** <https://github.com/EvanDavidMS/DrawAnimate-Niocat>
+> Versión publicada: **v0.2.0** (11 dic: Referencia, Exportar, Guardar/Abrir, paneles nuevos) · repo **público** <https://github.com/EvanDavidMS/DrawAnimate-Niocat>
 > · descarga: <https://github.com/EvanDavidMS/DrawAnimate-Niocat/releases/latest>
 
 App de escritorio (Windows) en Rust para dibujar con **trazos que tiemblan** ("boiling lines",
@@ -63,7 +63,7 @@ Ya funciona: pincel, borrador por trazo, mover (H o botón central), zoom con ru
 opacidad), temblor por capa, play/pausa (Espacio), Nuevo (borra todo, se puede deshacer), tema
 claro/oscuro, interruptor "Exportar sin fondo" (aún solo guarda la preferencia), actualizador.
 Atajos: B pincel, E borrador, H mover, Espacio play/pausa.
-**Guardar/Abrir (hecho 11 dic, sin publicar aún)** — `src/project.rs`: proyecto `.dan` = JSON (serde) con
+**Guardar/Abrir (hecho 11 dic, publicado en v0.2.0)** — `src/project.rs`: proyecto `.dan` = JSON (serde) con
 `app`/`version` (1), capas (trazos con puntos planos x,y…), ajustes de temblor, preferencias de exportación y las
 **referencias incrustadas** (bytes originales en base64; `RefImage.bytes`). Escritura atómica (`.dan.tmp` → rename).
 Hilo aparte con diálogo `rfd` (abre en `Downloads\Personaje`). Atajos Ctrl+S, Ctrl+Shift+S (guardar como; también
@@ -73,7 +73,7 @@ Al cerrar con cambios: `guard_close` cancela y baja el aviso "Tienes cambios sin
 guardar / Guardar y salir). Un `.dan` pasado como argumento al .exe se abre. Al abrir, las capas viejas se pliegan y
 las nuevas se despliegan; el historial de deshacer se limpia. Nuevo quita la ruta del archivo.
 
-**Exportar (hecho 11 dic, sin publicar aún)** — `src/export.rs` + `export_popover` en `main.rs`: el botón abre un
+**Exportar (hecho 11 dic, publicado en v0.2.0)** — `src/export.rs` + `export_popover` en `main.rs`: el botón abre un
 panel que baja con rebote (clic fuera / Esc lo cierra). Formatos: **Secuencia** (carpeta, `frame_01.png`…),
 **Tira** (spritesheet horizontal, para PNGTuber Plus; es el predeterminado), **GIF** (transparencia de 1 bit,
 corte en alfa 128) y **APNG** (crate `png`). Tamaño 100/50/25 %, Sin fondo (mismo ajuste que en Lienzo), Recortar al
@@ -82,7 +82,7 @@ trazos con extremos redondos). Bucle perfecto: fps = el mayor de las capas, fram
 (variantes/fps) — `export::timing`, máx. 240. Solo capas visibles; la referencia nunca. Hilo aparte, progreso en el
 botón; luego "Mostrar en carpeta". Pruebas en `export::tests` (escriben los 4 formatos en %TEMP%).
 
-**Referencia (hecha 11 dic, sin publicar aún)** — `src/reference.rs` + `reference_section` en `main.rs`:
+**Referencia (hecha 11 dic, publicada en v0.2.0)** — `src/reference.rs` + `reference_section` en `main.rs`:
 botón "Referencia" (diálogo `rfd`, varias imágenes, abre en `Downloads\Personaje\Mini`), arrastrar imágenes a la
 ventana, o pasarlas como argumentos al .exe. Se decodifican en un hilo (png/jpg/webp/bmp, máx. 2048 px) y llegan
 por canal (`poll_refs`). Se dibujan debajo de los trazos, encajadas en el lienzo; **no se exportan**.
