@@ -7,10 +7,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use egui::Pos2;
 
-use super::{StrokeData, wiggle_points};
+use super::{StrokeData, Talk, wiggle_points};
+use crate::fill::{self, FillData};
+use crate::geom::Affine;
+use crate::keys::{self, Key, Timeline};
 
 /// Límite de frames (bucles muy largos con fps distintos por capa).
 const MAX_FRAMES: usize = 240;
+/// Con animación por claves el bucle puede ser más largo (10 s ida y vuelta a 24 fps).
+const MAX_FRAMES_ANIM: usize = 720;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Format {
@@ -53,10 +58,23 @@ impl Format {
 #[derive(Clone)]
 pub struct LayerSnap {
     pub strokes: Vec<StrokeData>,
+    pub fills: Vec<FillData>,
     pub amount: f32,
     pub fps: f32,
     pub variants: usize,
     pub opacity: f32,
+    pub keys: Vec<Key>,
+    pub pivot: egui::Pos2,
+    pub talk: Talk,
+}
+
+impl LayerSnap {
+    fn has_ink(&self) -> bool {
+        !self.strokes.is_empty() || !self.fills.is_empty()
+    }
+    fn matrix(&self, t: f32) -> Affine {
+        if self.keys.is_empty() { Affine::IDENTITY } else { keys::pose_at(&self.keys, t).matrix(self.pivot) }
+    }
 }
 
 #[derive(Clone)]
@@ -70,6 +88,22 @@ pub struct Job {
     pub canvas: egui::Vec2,
     /// duración pedida para el MP4 (se redondea a vueltas completas del bucle)
     pub video_secs: u32,
+    /// línea de tiempo, si alguna capa tiene claves
+    pub anim: Option<Timeline>,
+    /// PNGTuber: exportar dos versiones (callado y hablando)
+    pub states: bool,
+    /// estado que se exporta (lo pone `run` al exportar los dos)
+    pub talking: bool,
+}
+
+impl Job {
+    fn visible(&self) -> impl Iterator<Item = &LayerSnap> {
+        self.layers.iter().filter(|l| l.talk.shows(self.talking))
+    }
+    /// ¿Hay capas de boca (callado / hablando)?
+    pub fn has_states(&self) -> bool {
+        self.layers.iter().any(|l| l.talk != Talk::Always && l.has_ink())
+    }
 }
 
 pub enum Msg {
@@ -149,18 +183,27 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+fn lcm(a: u64, b: u64) -> u64 {
+    a / gcd(a, b).max(1) * b
+}
+
 /// Frames por segundo del archivo y cuántos frames hacen falta para que todas las capas
-/// vuelvan a empezar a la vez (bucle perfecto).
-pub fn timing(layers: &[LayerSnap]) -> (u32, usize) {
+/// vuelvan a empezar a la vez (bucle perfecto). Con animación por claves: al menos 20 fps
+/// (múltiplo de la velocidad del temblor) y la vuelta entera de la línea de tiempo.
+pub fn timing(layers: &[LayerSnap], anim: Option<Timeline>) -> (u32, usize) {
     let live: Vec<(u64, u64)> = layers
         .iter()
-        .filter(|l| !l.strokes.is_empty())
+        .filter(|l| l.has_ink())
         .map(|l| (l.variants.max(1) as u64, l.fps.round().max(1.0) as u64))
         .collect();
     if live.is_empty() {
         return (10, 1);
     }
-    let out_fps = live.iter().map(|l| l.1).max().unwrap_or(10);
+    let wiggle_fps = live.iter().map(|l| l.1).max().unwrap_or(10);
+    let out_fps = match anim {
+        Some(_) => wiggle_fps * 20u64.div_ceil(wiggle_fps),
+        None => wiggle_fps,
+    };
     // periodo de cada capa = variantes / fps; mcm de fracciones = mcm(num) / mcd(den)
     let (mut num, mut den) = (1u64, 0u64);
     for &(n, f) in &live {
@@ -170,7 +213,19 @@ pub fn timing(layers: &[LayerSnap]) -> (u32, usize) {
         den = gcd(den, b);
     }
     let frames = (num * out_fps).div_ceil(den.max(1)) as usize;
-    (out_fps as u32, frames.clamp(1, MAX_FRAMES))
+    let Some(tl) = anim else {
+        return (out_fps as u32, frames.clamp(1, MAX_FRAMES));
+    };
+    let a = ((tl.cycle() * out_fps as f32).round() as u64).max(1);
+    let both = lcm(a, frames as u64) as usize;
+    // si el temblor y la animación juntos dan un bucle larguísimo, manda la animación
+    let n = if both <= MAX_FRAMES_ANIM { both } else { a as usize };
+    (out_fps as u32, n.clamp(1, MAX_FRAMES_ANIM))
+}
+
+/// Tiempo de la línea de tiempo en el frame `k`.
+fn time_of(job: &Job, frame: usize, out_fps: u32) -> f32 {
+    job.anim.map_or(0.0, |tl| tl.time_at(frame as f32 / out_fps.max(1) as f32))
 }
 
 fn variant_at(l: &LayerSnap, frame: usize, out_fps: u32) -> usize {
@@ -188,6 +243,8 @@ fn frame_points(l: &LayerSnap, s: &StrokeData, variant: usize) -> Vec<Pos2> {
 fn content_bounds(job: &Job, out_fps: u32, frames: usize) -> Option<egui::Rect> {
     let mut r = egui::Rect::NOTHING;
     for l in &job.layers {
+        // caja de la capa sin mover (con todas las variantes del temblor)…
+        let mut lr = egui::Rect::NOTHING;
         for s in &l.strokes {
             let mut seen = Vec::new();
             for k in 0..frames {
@@ -197,8 +254,22 @@ fn content_bounds(job: &Job, out_fps: u32, frames: usize) -> Option<egui::Rect> 
                 }
                 seen.push(v);
                 for p in frame_points(l, s, v) {
-                    r = r.union(egui::Rect::from_center_size(p, egui::vec2(s.width, s.width)));
+                    lr = lr.union(egui::Rect::from_center_size(p, egui::vec2(s.width, s.width)));
                 }
+            }
+        }
+        for f in &l.fills {
+            lr = lr.union(f.bounds());
+        }
+        if lr.min.x > lr.max.x {
+            continue;
+        }
+        // …y movida a cada pose de la animación
+        if l.keys.is_empty() {
+            r = r.union(lr);
+        } else {
+            for k in 0..frames {
+                r = r.union(l.matrix(time_of(job, k, out_fps)).bounds(lr));
             }
         }
     }
@@ -225,13 +296,27 @@ fn render(job: &Job, area: egui::Rect, frame: usize, out_fps: u32) -> Result<Fra
     if !job.transparent || job.format == Format::Mp4 {
         out.fill(tiny_skia::Color::WHITE);
     }
-    let map = |p: Pos2| ((p.x - area.min.x) * s, (p.y - area.min.y) * s);
-    for l in &job.layers {
-        if l.strokes.is_empty() || l.opacity <= 0.0 {
+    let time = time_of(job, frame, out_fps);
+    let out_m = Affine::scale(s).then_after(Affine::translate(-area.min.to_vec2()));
+    for l in job.visible() {
+        if !l.has_ink() || l.opacity <= 0.0 {
             continue;
         }
+        let lm = l.matrix(time);
+        let m = out_m.then_after(lm);
+        let map = |p: Pos2| {
+            let q = m.apply(p);
+            (q.x, q.y)
+        };
         // cada capa aparte: la opacidad se aplica a la capa entera (los cruces no se oscurecen)
         let mut layer = tiny_skia::Pixmap::new(w, h).ok_or("tamaño inválido")?;
+        // rellenos debajo de los trazos
+        for f in &l.fills {
+            if let Some(pm) = fill::pixmap(f) {
+                let pp = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                layer.draw_pixmap(0, 0, pm.as_ref(), &pp, fill::to_skia(m.then_after(f.xf)), None);
+            }
+        }
         let v = variant_at(l, frame, out_fps);
         for st in &l.strokes {
             let pts = frame_points(l, st, v);
@@ -239,7 +324,7 @@ fn render(job: &Job, area: egui::Rect, frame: usize, out_fps: u32) -> Result<Fra
             let c = st.color;
             paint.set_color_rgba8(c.r(), c.g(), c.b(), c.a());
             paint.anti_alias = true;
-            let width = (st.width * s).max(0.5);
+            let width = (st.width * s * lm.scale_factor()).max(0.5);
             if pts.len() == 1 {
                 let (x, y) = map(pts[0]);
                 if let Some(path) = tiny_skia::PathBuilder::from_circle(x, y, width * 0.5) {
@@ -278,7 +363,29 @@ fn render(job: &Job, area: egui::Rect, frame: usize, out_fps: u32) -> Result<Fra
 // ------------------------------------------------------------------ archivos
 
 fn run(job: &Job, dest: &Path, progress: &dyn Fn(usize, usize)) -> Result<PathBuf, String> {
-    let (out_fps, frames) = timing(&job.layers);
+    if !(job.states && job.has_states()) {
+        return run_one(job, dest, progress);
+    }
+    // PNGTuber: dos archivos (o dos carpetas), uno callado y otro hablando
+    let mut first = None;
+    for (talking, suffix) in [(false, "callado"), (true, "hablando")] {
+        let j = Job { talking, ..job.clone() };
+        let d = if job.format == Format::Sequence {
+            let d = dest.join(suffix);
+            std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+            d
+        } else {
+            let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "dibujo".into());
+            dest.with_file_name(format!("{stem}_{suffix}.{}", job.format.ext()))
+        };
+        let p = run_one(&j, &d, progress)?;
+        first.get_or_insert(p);
+    }
+    first.ok_or_else(|| "nada que exportar".to_owned())
+}
+
+fn run_one(job: &Job, dest: &Path, progress: &dyn Fn(usize, usize)) -> Result<PathBuf, String> {
+    let (out_fps, frames) = timing(&job.layers, job.anim);
     let canvas = egui::Rect::from_min_size(Pos2::ZERO, job.canvas);
     let area = if job.crop { content_bounds(job, out_fps, frames).unwrap_or(canvas) } else { canvas };
     let mut imgs = Vec::with_capacity(frames);
@@ -477,19 +584,43 @@ mod tests {
                 width: 10.0,
                 seed: 7,
             }],
+            fills: vec![],
             amount: 2.0,
             fps,
             variants,
             opacity: 1.0,
+            keys: vec![],
+            pivot: pos2(100.0, 100.0),
+            talk: Talk::Always,
+        }
+    }
+
+    fn job(layers: Vec<LayerSnap>, format: Format) -> Job {
+        Job {
+            layers,
+            format,
+            scale: 0.25,
+            transparent: format != Format::Gif,
+            crop: false,
+            canvas: egui::vec2(1000.0, 1000.0),
+            video_secs: 6,
+            anim: None,
+            states: true,
+            talking: false,
         }
     }
 
     #[test]
     fn loop_timing() {
-        assert_eq!(timing(&[layer(3, 10.0)]), (10, 3));
-        assert_eq!(timing(&[layer(3, 10.0), layer(2, 10.0)]), (10, 6));
+        assert_eq!(timing(&[layer(3, 10.0)], None), (10, 3));
+        assert_eq!(timing(&[layer(3, 10.0), layer(2, 10.0)], None), (10, 6));
         // 3 variantes a 10 fps (0,3 s) y 2 a 5 fps (0,4 s) → 1,2 s a 10 fps = 12 frames
-        assert_eq!(timing(&[layer(3, 10.0), layer(2, 5.0)]), (10, 12));
+        assert_eq!(timing(&[layer(3, 10.0), layer(2, 5.0)], None), (10, 12));
+        // con animación de 2 s: 20 fps (múltiplo de 10) y 40 frames (2 s, que también cierra el temblor de 6 frames → mcm 120)
+        let tl = Timeline { len: 2.0, mode: keys::Mode::Loop };
+        assert_eq!(timing(&[layer(3, 10.0)], Some(tl)), (20, 120));
+        let tl = Timeline { len: 1.5, mode: keys::Mode::Loop };
+        assert_eq!(timing(&[layer(2, 10.0)], Some(tl)), (20, 60));
         // 3 frames a 10 fps = 0,3 s → 2 s = 7 vueltas (2,1 s), 6 s = 20 vueltas exactas
         assert_eq!(video_loops(3, 10, 2), 7);
         assert_eq!(video_loops(3, 10, 6), 20);
@@ -499,8 +630,8 @@ mod tests {
 
     #[test]
     fn renders_and_crops() {
-        let job = Job { layers: vec![layer(3, 10.0)], format: Format::Apng, scale: 0.5, transparent: true, crop: true, canvas: egui::vec2(1000.0, 1000.0), video_secs: 6 };
-        let (fps, n) = timing(&job.layers);
+        let job = Job { scale: 0.5, crop: true, ..job(vec![layer(3, 10.0)], Format::Apng) };
+        let (fps, n) = timing(&job.layers, None);
         let b = content_bounds(&job, fps, n).unwrap();
         assert!(b.width() < 260.0 && b.width() > 200.0);
         let f = render(&job, b, 0, fps).unwrap();
@@ -510,12 +641,42 @@ mod tests {
     }
 
     #[test]
+    fn animated_layer_moves_and_states_split() {
+        use crate::geom::Pose;
+        let mut l = layer(2, 10.0);
+        l.keys = vec![
+            Key { uid: 1, t: 0.0, pose: Pose::REST, ease: keys::Ease::Linear },
+            Key { uid: 2, t: 1.0, pose: Pose { pos: egui::vec2(400.0, 0.0), rot: 0.0, scale: 1.0 }, ease: keys::Ease::Linear },
+        ];
+        let mut j = job(vec![l], Format::Apng);
+        j.anim = Some(Timeline { len: 1.0, mode: keys::Mode::Loop });
+        j.crop = true;
+        j.scale = 1.0;
+        let (fps, n) = timing(&j.layers, j.anim);
+        let b = content_bounds(&j, fps, n).unwrap();
+        // el trazo (100..300) se desplaza hasta +400: la caja cubre todo el recorrido
+        assert!(b.right() > 650.0 && b.left() < 110.0, "{b:?}");
+
+        // capa de boca: dos archivos
+        let dir = std::env::temp_dir().join("drawanimate-test-states");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = layer(2, 10.0);
+        a.talk = Talk::Talking;
+        let j = job(vec![layer(2, 10.0), a], Format::Sheet);
+        run(&j, &dir.join("pj.png"), &|_, _| {}).unwrap();
+        assert!(dir.join("pj_callado.png").exists());
+        assert!(dir.join("pj_hablando.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn writes_every_format() {
         let dir = std::env::temp_dir().join("drawanimate-test-export");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for f in Format::ALL {
-            let job = Job { layers: vec![layer(3, 10.0)], format: f, scale: 0.25, transparent: f != Format::Gif, crop: false, canvas: egui::vec2(1000.0, 1000.0), video_secs: 6 };
+            let job = job(vec![layer(3, 10.0)], f);
             let dest = if f == Format::Sequence { dir.clone() } else { dir.join(format!("out_{}", f.label())) };
             let p = run(&job, &dest, &|_, _| {}).unwrap();
             assert!(p.exists());

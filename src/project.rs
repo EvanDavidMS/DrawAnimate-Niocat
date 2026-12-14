@@ -12,7 +12,8 @@ use super::reference::{Decoded, decode_bytes};
 
 pub const EXT: &str = "dan";
 const APP: &str = "DrawAnimate-Niocat";
-const VERSION: u32 = 1;
+/// 2: claves de animación, pivote, rellenos, estados PNGTuber y línea de tiempo.
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct StrokeFile {
@@ -32,6 +33,49 @@ pub struct LayerFile {
     pub wiggle_fps: f32,
     pub wiggle_variants: f32,
     pub strokes: Vec<StrokeFile>,
+    #[serde(default)]
+    pub fills: Vec<FillFile>,
+    #[serde(default)]
+    pub keys: Vec<KeyFile>,
+    #[serde(default)]
+    pub pivot: Option<[f32; 2]>,
+    /// 0 siempre, 1 callado, 2 hablando
+    #[serde(default)]
+    pub talk: u8,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct FillFile {
+    pub color: [u8; 4],
+    pub w: u32,
+    pub h: u32,
+    /// de píxel de la máscara a la capa: a, b, c, d, tx, ty
+    pub xf: [f32; 6],
+    /// máscara en PNG gris, base64
+    pub mask: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct KeyFile {
+    pub t: f32,
+    pub pos: [f32; 2],
+    pub rot: f32,
+    pub scale: f32,
+    /// 0 lineal, 1 suave, 2 frenar, 3 rebote
+    pub ease: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct AnimFile {
+    pub len: f32,
+    pub ping_pong: bool,
+}
+
+impl Default for AnimFile {
+    fn default() -> Self {
+        Self { len: 2.0, ping_pong: false }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -90,6 +134,8 @@ pub struct ProjectFile {
     /// tamaño del lienzo (los proyectos viejos no lo tienen: 1000 × 1000)
     #[serde(default = "default_canvas")]
     pub canvas: [f32; 2],
+    #[serde(default)]
+    pub anim: AnimFile,
 }
 
 fn default_canvas() -> [f32; 2] {
@@ -104,6 +150,7 @@ impl ProjectFile {
         refs: &[(String, &[u8])],
         export: ExportPrefs,
         canvas: [f32; 2],
+        anim: AnimFile,
     ) -> Self {
         Self {
             app: APP.to_owned(),
@@ -114,6 +161,7 @@ impl ProjectFile {
             references: refs.iter().map(|(n, b)| RefFile { name: n.clone(), data: STANDARD.encode(b) }).collect(),
             export,
             canvas,
+            anim,
         }
     }
 }
@@ -275,6 +323,10 @@ mod tests {
                     wiggle_fps: 10.0,
                     wiggle_variants: 3.0,
                     strokes: vec![StrokeFile { color: [1, 2, 3, 255], width: 6.0, seed: 42, points: vec![1.5, 2.0, 30.0, 40.25] }],
+                    fills: vec![FillFile { color: [9, 9, 9, 255], w: 2, h: 1, xf: [1.0, 0.0, 0.0, 1.0, 5.0, 6.0], mask: "x".into() }],
+                    keys: vec![KeyFile { t: 0.5, pos: [3.0, 4.0], rot: 0.25, scale: 1.5, ease: 3 }],
+                    pivot: Some([10.0, 20.0]),
+                    talk: 2,
                 },
                 LayerFile {
                     name: "Ojos".into(),
@@ -284,12 +336,17 @@ mod tests {
                     wiggle_fps: 12.0,
                     wiggle_variants: 4.0,
                     strokes: vec![],
+                    fills: vec![],
+                    keys: vec![],
+                    pivot: None,
+                    talk: 0,
                 },
             ],
             RefSettings { visible: true, opacity: 0.5, scale: 0.7, offset: [10.0, -5.0], current: 0 },
             &[("frame".to_owned(), &png)],
             ExportPrefs::default(),
             [1200.0, 900.0],
+            AnimFile { len: 3.5, ping_pong: true },
         )
     }
 
@@ -305,6 +362,20 @@ mod tests {
         assert_eq!(back.refs.len(), 1);
         assert_eq!(back.refs[0].size, [4, 3]);
         assert!(!p.with_extension("dan.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opens_version_1() {
+        // un proyecto de la v0.3 (sin claves, rellenos ni línea de tiempo)
+        let dir = std::env::temp_dir().join("drawanimate-test-project-v1");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("viejo.dan");
+        let json = r#"{"app":"DrawAnimate-Niocat","version":1,"active":0,"layers":[{"name":"A","visible":true,"opacity":1.0,"wiggle_amount":2.0,"wiggle_fps":10.0,"wiggle_variants":3.0,"strokes":[]}]}"#;
+        std::fs::write(&p, json).unwrap();
+        let back = read(&p).unwrap();
+        assert!(back.file.layers[0].keys.is_empty());
+        assert_eq!(back.file.anim, AnimFile::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

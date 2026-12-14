@@ -16,13 +16,15 @@ pub enum Flyout {
     Brush,
     Wiggle,
     Reference,
+    Talk,
     Canvas,
 }
 
-const RAIL: [(Flyout, Icon, &str); 4] = [
-    (Flyout::Brush, Icon::Palette, "Pincel · color y grosor"),
+const RAIL: [(Flyout, Icon, &str); 5] = [
+    (Flyout::Brush, Icon::Palette, "Pincel · color, grosor y estabilizador"),
     (Flyout::Wiggle, Icon::Wave, "Temblor"),
     (Flyout::Reference, Icon::Image, "Referencia"),
+    (Flyout::Talk, Icon::Mouth, "PNGTuber · boca callada / hablando"),
     (Flyout::Canvas, Icon::Frame, "Lienzo · tamaño"),
 ];
 
@@ -294,13 +296,22 @@ impl App {
             medium(14.0),
             fg.gamma_multiply(name_alpha),
         );
-        p.text(
+        let count = p.text(
             pos2(row.right() - 16.0 - 100.0 * act, cy),
             Align2::RIGHT_CENTER,
-            format!("{}", l.strokes.len()),
+            format!("{}", l.strokes.len() + l.fills.len()),
             regular(12.0),
             fg_mut.gamma_multiply(1.0 - act),
         );
+        // marcas: animada (rombo) y boca (PNGTuber)
+        let mut mx = count.left() - 12.0;
+        if l.animated() {
+            icon(&p, Icon::Key, pos2(mx, cy), 12.0, fg_mut.gamma_multiply(1.0 - act));
+            mx -= 18.0;
+        }
+        if l.talk != crate::Talk::Always {
+            icon(&p, Icon::Mouth, pos2(mx, cy), 14.0, fg_mut.gamma_multiply(1.0 - act));
+        }
 
         // acciones: subir, bajar, borrar (aparecen al pasar o en la seleccionada)
         let can_up = alive && (i + 1..n).any(|j| self.layers[j].dying.is_none());
@@ -596,6 +607,7 @@ impl App {
                             Flyout::Brush => self.brush_section(ui, t),
                             Flyout::Wiggle => self.wiggle_section(ui, t),
                             Flyout::Reference => self.reference_section(ui, t, now),
+                            Flyout::Talk => self.talk_section(ui, t),
                             Flyout::Canvas => self.canvas_section(ui, t),
                         }
                     });
@@ -752,6 +764,47 @@ impl App {
 
         ui.add_space(6.0);
         slider(ui, t, Id::unique("sl-width"), "Grosor", &mut self.width, 1.0..=60.0, 1.0, |v| format!("{v:.0} px"));
+        ui.add_space(4.0);
+        slider(ui, t, Id::unique("sl-stab"), "Estabilizador", &mut self.stabilizer, 0.0..=1.0, 0.05, |v| {
+            if v < 0.025 { "Apagado".to_owned() } else { format!("{:.0}%", v * 100.0) }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("Ctrl + rueda = grosor · Shift = línea recta · Alt + clic = tomar color")
+                .font(regular(11.5))
+                .color(t.mut_),
+        );
+    }
+
+    /// PNGTuber: cada capa se ve siempre, solo callado o solo hablando (boca cerrada / abierta).
+    fn talk_section(&mut self, ui: &mut egui::Ui, t: &Tok) {
+        section(ui, t, "PNGTuber", "Qué capas se ven al hablar · T = vista previa");
+        ui.add_space(2.0);
+        let preview = ["Callado", "Hablando"];
+        if let Some(i) = segmented(ui, t, Id::unique("talk-prev"), &preview, Some(self.talking as usize)) {
+            self.talking = i == 1;
+        }
+        ui.add_space(10.0);
+        let names: Vec<&str> = crate::Talk::ALL.iter().map(|x| x.label()).collect();
+        // de arriba hacia abajo, como en Capas
+        let order: Vec<usize> = (0..self.layers.len()).rev().filter(|&i| self.layers[i].dying.is_none()).collect();
+        egui::ScrollArea::vertical().id_salt("talk-scroll").max_height(330.0).show(ui, |ui| {
+            for i in order {
+                let uid = self.layers[i].uid;
+                ui.label(egui::RichText::new(&self.layers[i].name).font(medium(13.0)).color(t.ink));
+                ui.add_space(1.0);
+                let cur = crate::Talk::ALL.iter().position(|x| *x == self.layers[i].talk);
+                if let Some(k) = segmented(ui, t, Id::unique(("talk", uid)), &names, cur) {
+                    self.layers[i].talk = crate::Talk::ALL[k];
+                }
+                ui.add_space(8.0);
+            }
+        });
+        ui.label(
+            egui::RichText::new("Al exportar salen dos archivos: _callado y _hablando.")
+                .font(regular(11.5))
+                .color(t.mut_),
+        );
     }
 
     fn wiggle_section(&mut self, ui: &mut egui::Ui, t: &Tok) {

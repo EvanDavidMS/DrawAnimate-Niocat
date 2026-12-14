@@ -2,11 +2,18 @@
 
 mod anim;
 mod export;
+mod fill;
+mod geom;
 mod icons;
+mod install;
+mod keys;
 mod panels;
 mod project;
 mod reference;
+mod settings;
 mod theme;
+mod timeline;
+mod tools;
 mod updater;
 mod widgets;
 
@@ -50,27 +57,91 @@ const DISCARD: &str = "¿Descartar cambios?";
 const INK_FIXED: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1B);
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--desinstalar") {
+        install::uninstall();
+        return Ok(());
+    }
+    let prefs = settings::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("DrawAnimate · Niocat")
         .with_inner_size([1400.0, 860.0])
         .with_min_inner_size([1080.0, 680.0]);
+    // la ventana vuelve a donde estaba (y con su tamaño)
+    let placed = settings::window(&prefs);
+    if let Some((pos, size)) = placed {
+        viewport = viewport.with_position(pos).with_inner_size(size);
+    }
+    if prefs.maximized {
+        viewport = viewport.with_maximized(true);
+    }
     if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon-192.png")) {
         let img = img.to_rgba8();
         let (w, h) = img.dimensions();
         viewport = viewport.with_icon(Arc::new(egui::IconData { rgba: img.into_raw(), width: w, height: h }));
     }
-    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    let options = eframe::NativeOptions { viewport, centered: placed.is_none(), ..Default::default() };
     eframe::run_native("DrawAnimate-Niocat", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 // ---------------------------------------------------------------- datos
 
 #[derive(Clone)]
-struct StrokeData {
-    points: Vec<Pos2>,
-    color: Color32,
-    width: f32,
-    seed: u32,
+pub struct StrokeData {
+    pub points: Vec<Pos2>,
+    pub color: Color32,
+    pub width: f32,
+    pub seed: u32,
+}
+
+/// Para PNGTuber: en qué estado se ve la capa (p. ej. boca cerrada / abierta).
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum Talk {
+    #[default]
+    Always,
+    Quiet,
+    Talking,
+}
+
+impl Talk {
+    pub const ALL: [Talk; 3] = [Talk::Always, Talk::Quiet, Talk::Talking];
+    pub fn label(self) -> &'static str {
+        match self {
+            Talk::Always => "Siempre",
+            Talk::Quiet => "Callado",
+            Talk::Talking => "Hablando",
+        }
+    }
+    /// ¿Se ve cuando el personaje está (o no) hablando?
+    pub fn shows(self, talking: bool) -> bool {
+        match self {
+            Talk::Always => true,
+            Talk::Quiet => !talking,
+            Talk::Talking => talking,
+        }
+    }
+}
+
+/// Lo dibujado en una capa (para deshacer cambios que tocan muchos trazos a la vez).
+#[derive(Clone)]
+pub struct Content {
+    pub strokes: Vec<StrokeData>,
+    pub fills: Vec<fill::FillData>,
+}
+
+impl Content {
+    fn same(&self, o: &Content) -> bool {
+        self.strokes.len() == o.strokes.len()
+            && self.fills.len() == o.fills.len()
+            && self.strokes.iter().zip(&o.strokes).all(|(a, b)| a.seed == b.seed && a.points == b.points && a.width == b.width)
+            && self.fills.iter().zip(&o.fills).all(|(a, b)| Arc::ptr_eq(&a.mask, &b.mask) && a.xf == b.xf)
+    }
+}
+
+/// La animación de una capa (claves y pivote).
+#[derive(Clone, PartialEq)]
+pub struct AnimState {
+    pub keys: Vec<keys::Key>,
+    pub pivot: Option<Pos2>,
 }
 
 struct Layer {
@@ -79,6 +150,13 @@ struct Layer {
     visible: bool,
     opacity: f32,
     strokes: Vec<StrokeData>,
+    /// rellenos (van debajo de los trazos de la capa)
+    fills: Vec<fill::FillData>,
+    /// fotogramas clave (vacío = capa quieta)
+    keys: Vec<keys::Key>,
+    /// punto de giro, en coordenadas de la capa (`None` = centro de lo dibujado)
+    pivot: Option<Pos2>,
+    talk: Talk,
     wiggle_amount: f32,
     wiggle_fps: f32,
     wiggle_variants: f32,
@@ -96,6 +174,10 @@ impl Layer {
             visible: true,
             opacity: 1.0,
             strokes: Vec::new(),
+            fills: Vec::new(),
+            keys: Vec::new(),
+            pivot: None,
+            talk: Talk::Always,
             wiggle_amount: 2.0,
             wiggle_fps: 10.0,
             wiggle_variants: 3.0,
@@ -106,12 +188,58 @@ impl Layer {
     fn variants(&self) -> usize {
         self.wiggle_variants.round().max(2.0) as usize
     }
+    fn animated(&self) -> bool {
+        self.keys.len() >= 2 || self.keys.first().is_some_and(|k| !k.pose.is_rest())
+    }
+    fn is_empty(&self) -> bool {
+        self.strokes.is_empty() && self.fills.is_empty()
+    }
+    /// Caja de lo dibujado, en coordenadas de la capa.
+    fn local_bounds(&self) -> Option<Rect> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut r = Rect::NOTHING;
+        for s in &self.strokes {
+            for p in &s.points {
+                r.extend_with(*p);
+            }
+        }
+        for f in &self.fills {
+            r = r.union(f.bounds());
+        }
+        Some(r)
+    }
+    fn pivot_or(&self, fallback: Pos2) -> Pos2 {
+        self.pivot.or_else(|| self.local_bounds().map(|b| b.center())).unwrap_or(fallback)
+    }
+    /// De coordenadas de la capa al lienzo en el tiempo `t`.
+    fn matrix(&self, t: f32, fallback_pivot: Pos2) -> geom::Affine {
+        if self.keys.is_empty() {
+            return geom::Affine::IDENTITY;
+        }
+        keys::pose_at(&self.keys, t).matrix(self.pivot_or(fallback_pivot))
+    }
+    fn content(&self) -> Content {
+        Content { strokes: self.strokes.clone(), fills: self.fills.clone() }
+    }
+    fn set_content(&mut self, c: Content) {
+        self.strokes = c.strokes;
+        self.fills = c.fills;
+    }
+    fn anim_state(&self) -> AnimState {
+        AnimState { keys: self.keys.clone(), pivot: self.pivot }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tool {
+pub enum Tool {
     Brush,
     Eraser,
+    Shape,
+    Fill,
+    Lasso,
+    Pose,
     Hand,
 }
 
@@ -120,6 +248,8 @@ struct RefImage {
     uid: u64,
     name: String,
     tex: egui::TextureHandle,
+    /// píxeles (para el cuentagotas)
+    rgba: Arc<Vec<u8>>,
     /// archivo original, para guardarlo dentro del proyecto
     bytes: Arc<Vec<u8>>,
     size: Vec2,
@@ -131,11 +261,25 @@ struct RefImage {
 /// borrar capas no rompe el historial; si la capa ya no existe, ese paso no hace nada.
 enum Action {
     Added { layer: u64, stroke: StrokeData },
-    Erased { layer: u64, strokes: Vec<(usize, StrokeData)> },
-    Cleared { strokes: Vec<(u64, Vec<StrokeData>)> },
+    /// borrar, rellenar, mover con el lazo…: lo dibujado de la capa antes y después
+    Content { layer: u64, before: Content, after: Content },
+    /// claves o pivote de una capa
+    Anim { layer: u64, before: AnimState, after: AnimState },
+    Cleared { layers: Vec<(u64, Content, AnimState)> },
     /// cambio de tamaño del lienzo (el dibujo se recentra)
     Resized { from: Vec2, to: Vec2 },
 }
+
+/// Herramientas y su tecla.
+const TOOL_KEYS: [(egui::Key, Tool); 7] = [
+    (egui::Key::B, Tool::Brush),
+    (egui::Key::E, Tool::Eraser),
+    (egui::Key::U, Tool::Shape),
+    (egui::Key::G, Tool::Fill),
+    (egui::Key::L, Tool::Lasso),
+    (egui::Key::P, Tool::Pose),
+    (egui::Key::H, Tool::Hand),
+];
 
 /// Máximo de frames (variantes) de temblor por capa.
 pub const MAX_FRAMES: usize = 12;
@@ -163,7 +307,35 @@ struct App {
     view_anim: Option<ViewAnim>,
     fit_pending: bool,
     current: Option<StrokeData>,
-    erasing: Vec<(usize, StrokeData)>,
+    /// lo que había en la capa al empezar a borrar (para deshacer)
+    erase_before: Option<Content>,
+    /// punto suavizado del estabilizador
+    smooth: Option<Pos2>,
+    /// 0 = sin estabilizar, 1 = muy suave
+    stabilizer: f32,
+    /// radio del borrador en pantalla
+    eraser: f32,
+    shape: tools::ShapeKind,
+    lasso: Vec<Pos2>,
+    sel: Option<tools::Selection>,
+    sel_drag: Option<tools::SelDrag>,
+    pose_drag: Option<tools::PoseDrag>,
+    /// aviso corto junto al cursor (p. ej. "Haz clic dentro de un área cerrada")
+    tool_hint: Option<(&'static str, f64)>,
+    timeline: keys::Timeline,
+    /// punto de la vuelta de animación (segundos)
+    phase: f32,
+    timeline_open: bool,
+    tl_was_open: bool,
+    tl_scroll: usize,
+    sel_key: Option<u64>,
+    key_drag: Option<timeline::KeyDrag>,
+    onion: bool,
+    /// vista previa PNGTuber: hablando o callado
+    talking: bool,
+    export_states: bool,
+    saved_settings: settings::Settings,
+    settings_changed: Option<f64>,
     next_seed: u32,
     undo: Vec<Action>,
     redo: Vec<Action>,
@@ -178,6 +350,7 @@ struct App {
     flyout_shown: Option<panels::Flyout>,
     rail_rects: Vec<Rect>,
     dock_swatch: Rect,
+    shape_btn: Rect,
     canvas_area: Rect,
     canvas_size: Vec2,
     canvas_pending: Vec2,
@@ -216,9 +389,14 @@ struct App {
     toast: Option<(String, f64)>,
     logo: Option<egui::TextureHandle>,
     start: Option<f64>,
+    /// hora del frame actual (para avisos lanzados desde atajos)
+    now: f64,
     tray_w: f32,
     update: updater::Shared,
     update_shown: Option<(String, bool, f64)>,
+    install_card: InstallCard,
+    install_job: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    install_done_at: Option<f64>,
 }
 
 impl App {
@@ -243,26 +421,52 @@ impl App {
         }
         let mut ojos = Layer::new(2, "Ojos", -10.0);
         ojos.wiggle_amount = 1.5;
+        let prefs = settings::load();
+        settings::register_dan_files();
+        install::refresh_if_installed();
+        // ofrecer instalar: una vez, si esta copia no es la instalada
+        let offer_install = !prefs.install_asked && !install::is_dev() && !install::running_installed();
         let mut app = Self {
             layers: vec![Layer::new(1, "Cuerpo", -10.0), ojos, Layer::new(3, "Boca", -10.0)],
             active: 0,
             next_uid: 4,
             tool: Tool::Brush,
             color: PALETTE[0],
-            width: 6.0,
+            width: prefs.width,
             playing: true,
             zoom: 0.7,
             pan: Vec2::ZERO,
             view_anim: None,
             fit_pending: true,
             current: None,
-            erasing: Vec::new(),
+            erase_before: None,
+            smooth: None,
+            stabilizer: prefs.stabilizer,
+            eraser: prefs.eraser,
+            shape: tools::ShapeKind::Ellipse,
+            lasso: Vec::new(),
+            sel: None,
+            sel_drag: None,
+            pose_drag: None,
+            tool_hint: None,
+            timeline: keys::Timeline::default(),
+            phase: 0.0,
+            timeline_open: false,
+            tl_was_open: false,
+            tl_scroll: 0,
+            sel_key: None,
+            key_drag: None,
+            onion: prefs.onion,
+            talking: false,
+            export_states: true,
+            saved_settings: prefs.clone(),
+            settings_changed: None,
             next_seed: 1,
             undo: Vec::new(),
             redo: Vec::new(),
             export_transparent: true,
-            dark: false,
-            last_dark_t: 0.0,
+            dark: prefs.dark,
+            last_dark_t: -1.0,
             more_colors: false,
             more_colors_h: 0.0,
             rename: None,
@@ -271,6 +475,7 @@ impl App {
             flyout_shown: None,
             rail_rects: Vec::new(),
             dock_swatch: Rect::NOTHING,
+            shape_btn: Rect::NOTHING,
             canvas_area: Rect::NOTHING,
             canvas_size: CANVAS_DEFAULT,
             canvas_pending: CANVAS_DEFAULT,
@@ -306,9 +511,13 @@ impl App {
             toast: None,
             logo,
             start: None,
+            now: 0.0,
             tray_w: 470.0,
             update: updater::start(cc.egui_ctx.clone()),
             update_shown: None,
+            install_card: if offer_install { InstallCard::Ask(None) } else { InstallCard::Hidden },
+            install_job: None,
+            install_done_at: None,
         };
         app.saved_sig = app.signature();
         app
@@ -331,8 +540,30 @@ impl App {
                 st.seed.hash(&mut h);
                 st.points.len().hash(&mut h);
                 st.color.to_array().hash(&mut h);
+                if let (Some(a), Some(b)) = (st.points.first(), st.points.last()) {
+                    for v in [a.x, a.y, b.x, b.y, st.width] {
+                        v.to_bits().hash(&mut h);
+                    }
+                }
             }
+            for f in &l.fills {
+                (Arc::as_ptr(&f.mask) as usize).hash(&mut h);
+                f.color.to_array().hash(&mut h);
+                for v in f.xf.to_array() {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+            for k in &l.keys {
+                for v in [k.t, k.pose.pos.x, k.pose.pos.y, k.pose.rot, k.pose.scale] {
+                    v.to_bits().hash(&mut h);
+                }
+                k.ease.index().hash(&mut h);
+            }
+            l.pivot.map(|p| (p.x.to_bits(), p.y.to_bits())).hash(&mut h);
+            (l.talk as u8).hash(&mut h);
         }
+        self.timeline.len.to_bits().hash(&mut h);
+        (self.timeline.mode == keys::Mode::PingPong).hash(&mut h);
         for r in self.refs.iter().filter(|r| r.dying.is_none()) {
             r.uid.hash(&mut h);
         }
@@ -371,6 +602,30 @@ impl App {
                         points: st.points.iter().flat_map(|p| [p.x, p.y]).collect(),
                     })
                     .collect(),
+                fills: l
+                    .fills
+                    .iter()
+                    .map(|f| project::FillFile {
+                        color: f.color.to_array(),
+                        w: f.w,
+                        h: f.h,
+                        xf: f.xf.to_array(),
+                        mask: fill::encode_mask(&f.mask, f.w, f.h),
+                    })
+                    .collect(),
+                keys: l
+                    .keys
+                    .iter()
+                    .map(|k| project::KeyFile {
+                        t: k.t,
+                        pos: [k.pose.pos.x, k.pose.pos.y],
+                        rot: k.pose.rot,
+                        scale: k.pose.scale,
+                        ease: k.ease.index(),
+                    })
+                    .collect(),
+                pivot: l.pivot.map(|p| [p.x, p.y]),
+                talk: l.talk as u8,
             })
             .collect();
         let live_refs: Vec<&RefImage> = self.refs.iter().filter(|r| r.dying.is_none()).collect();
@@ -395,6 +650,7 @@ impl App {
                 video_secs: self.export_secs,
             },
             [self.canvas_size.x, self.canvas_size.y],
+            project::AnimFile { len: self.timeline.len, ping_pong: self.timeline.mode == keys::Mode::PingPong },
         )
     }
 
@@ -448,6 +704,38 @@ impl App {
                     seed: st.seed,
                 })
                 .collect();
+            l.fills = lf
+                .fills
+                .iter()
+                .filter_map(|ff| {
+                    let mask = fill::decode_mask(&ff.mask, ff.w, ff.h)?;
+                    Some(fill::FillData {
+                        color: Color32::from_rgba_premultiplied(ff.color[0], ff.color[1], ff.color[2], ff.color[3]),
+                        w: ff.w,
+                        h: ff.h,
+                        mask: Arc::new(mask),
+                        xf: geom::Affine::from_array(ff.xf),
+                        tex: None,
+                    })
+                })
+                .collect();
+            l.keys = lf
+                .keys
+                .iter()
+                .map(|k| {
+                    let uid = self.next_uid;
+                    self.next_uid += 1;
+                    keys::Key {
+                        uid,
+                        t: k.t.max(0.0),
+                        pose: geom::Pose { pos: vec2(k.pos[0], k.pos[1]), rot: k.rot, scale: k.scale.clamp(0.02, 50.0) },
+                        ease: keys::Ease::from_index(k.ease),
+                    }
+                })
+                .collect();
+            keys::sort(&mut l.keys);
+            l.pivot = lf.pivot.map(|p| pos2(p[0], p[1]));
+            l.talk = Talk::ALL.get(lf.talk as usize).copied().unwrap_or_default();
             self.next_seed = self.next_seed.max(l.strokes.len() as u32 + 1);
             self.layers.push(l);
         }
@@ -467,6 +755,7 @@ impl App {
                 uid,
                 name: d.name,
                 tex,
+                rgba: Arc::new(d.rgba),
                 bytes: d.bytes,
                 size: vec2(d.size[0] as f32, d.size[1] as f32),
                 born: now,
@@ -491,9 +780,19 @@ impl App {
         self.canvas_size = vec2(f.canvas[0].clamp(CANVAS_MIN, CANVAS_MAX), f.canvas[1].clamp(CANVAS_MIN, CANVAS_MAX));
         self.canvas_pending = self.canvas_size;
         self.refit = true;
+        self.timeline = keys::Timeline {
+            len: f.anim.len.clamp(keys::LEN_MIN, keys::LEN_MAX),
+            mode: if f.anim.ping_pong { keys::Mode::PingPong } else { keys::Mode::Loop },
+        };
+        self.phase = 0.0;
+        self.sel_key = None;
+        self.sel = None;
+        if self.layers.iter().any(|l| l.dying.is_none() && l.animated()) {
+            self.timeline_open = true;
+        }
 
         self.current = None;
-        self.erasing.clear();
+        self.erase_before = None;
         self.undo.clear();
         self.redo.clear();
         self.rename = None;
@@ -554,7 +853,7 @@ impl App {
         }
     }
 
-    fn live_layers(&self) -> usize {
+    pub(crate) fn live_layers(&self) -> usize {
         self.layers.iter().filter(|l| l.dying.is_none()).count()
     }
 
@@ -580,8 +879,15 @@ impl App {
     fn poll_refs(&mut self, ctx: &egui::Context, now: f64) {
         let dropped: Vec<std::path::PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if !dropped.is_empty() {
-            self.ref_loader.load_paths(ctx, dropped);
+        let (dans, imgs): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| project::is_project(p));
+        if !imgs.is_empty() {
+            self.ref_loader.load_paths(ctx, imgs);
+        }
+        if let Some(p) = dans.into_iter().next() {
+            if !self.io.busy {
+                self.io_kind = "abrir";
+                self.io.open(ctx, Some(p));
+            }
         }
         while let Ok(msg) = self.ref_loader.rx.try_recv() {
             match msg {
@@ -599,6 +905,7 @@ impl App {
                         uid,
                         name: d.name,
                         tex,
+                        rgba: Arc::new(d.rgba),
                         bytes: d.bytes,
                         size: vec2(d.size[0] as f32, d.size[1] as f32),
                         born: now,
@@ -655,22 +962,38 @@ impl App {
 
     /// Mueve todo el dibujo (al cambiar el tamaño del lienzo se recentra).
     fn shift_all(&mut self, d: Vec2) {
+        fn shift_content(c: &mut Content, d: Vec2) {
+            c.strokes.iter_mut().for_each(|st| st.points.iter_mut().for_each(|p| *p += d));
+            c.fills.iter_mut().for_each(|f| f.xf = geom::Affine::translate(d).then_after(f.xf));
+        }
+        fn shift_anim(a: &mut AnimState, d: Vec2) {
+            if let Some(p) = &mut a.pivot {
+                *p += d;
+            }
+        }
         for l in &mut self.layers {
-            for st in &mut l.strokes {
-                for p in &mut st.points {
-                    *p += d;
-                }
+            let mut c = Content { strokes: std::mem::take(&mut l.strokes), fills: std::mem::take(&mut l.fills) };
+            shift_content(&mut c, d);
+            l.set_content(c);
+            if let Some(p) = &mut l.pivot {
+                *p += d;
             }
         }
         for a in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             match a {
                 Action::Added { stroke, .. } => stroke.points.iter_mut().for_each(|p| *p += d),
-                Action::Erased { strokes, .. } => {
-                    strokes.iter_mut().for_each(|(_, st)| st.points.iter_mut().for_each(|p| *p += d))
+                Action::Content { before, after, .. } => {
+                    shift_content(before, d);
+                    shift_content(after, d);
                 }
-                Action::Cleared { strokes } => strokes
-                    .iter_mut()
-                    .for_each(|(_, v)| v.iter_mut().for_each(|st| st.points.iter_mut().for_each(|p| *p += d))),
+                Action::Anim { before, after, .. } => {
+                    shift_anim(before, d);
+                    shift_anim(after, d);
+                }
+                Action::Cleared { layers } => layers.iter_mut().for_each(|(_, c, a)| {
+                    shift_content(c, d);
+                    shift_anim(a, d);
+                }),
                 Action::Resized { .. } => {}
             }
         }
@@ -697,25 +1020,30 @@ impl App {
 
     fn do_undo(&mut self) {
         let Some(a) = self.undo.pop() else { return };
+        self.sel = None;
         match &a {
             Action::Added { layer, .. } => {
                 if let Some(i) = self.layer_idx(*layer) {
                     self.layers[i].strokes.pop();
                 }
             }
-            Action::Erased { layer, strokes } => {
-                if let Some(li) = self.layer_idx(*layer) {
-                    for (idx, st) in strokes.iter().rev() {
-                        let v = &mut self.layers[li].strokes;
-                        let i = (*idx).min(v.len());
-                        v.insert(i, st.clone());
-                    }
+            Action::Content { layer, before, .. } => {
+                if let Some(i) = self.layer_idx(*layer) {
+                    self.layers[i].set_content(before.clone());
                 }
             }
-            Action::Cleared { strokes } => {
-                for (uid, v) in strokes {
+            Action::Anim { layer, before, .. } => {
+                if let Some(i) = self.layer_idx(*layer) {
+                    self.layers[i].keys = before.keys.clone();
+                    self.layers[i].pivot = before.pivot;
+                }
+            }
+            Action::Cleared { layers } => {
+                for (uid, c, a) in layers {
                     if let Some(i) = self.layer_idx(*uid) {
-                        self.layers[i].strokes = v.clone();
+                        self.layers[i].set_content(c.clone());
+                        self.layers[i].keys = a.keys.clone();
+                        self.layers[i].pivot = a.pivot;
                     }
                 }
             }
@@ -731,26 +1059,32 @@ impl App {
 
     fn do_redo(&mut self) {
         let Some(a) = self.redo.pop() else { return };
+        self.sel = None;
         match &a {
             Action::Added { layer, stroke } => {
                 if let Some(i) = self.layer_idx(*layer) {
                     self.layers[i].strokes.push(stroke.clone());
                 }
             }
-            Action::Erased { layer, strokes } => {
-                if let Some(li) = self.layer_idx(*layer) {
-                    for (idx, _) in strokes.iter() {
-                        let v = &mut self.layers[li].strokes;
-                        if *idx < v.len() {
-                            v.remove(*idx);
-                        }
-                    }
+            Action::Content { layer, after, .. } => {
+                if let Some(i) = self.layer_idx(*layer) {
+                    self.layers[i].set_content(after.clone());
                 }
             }
-            Action::Cleared { strokes } => {
-                for (uid, _) in strokes {
+            Action::Anim { layer, after, .. } => {
+                if let Some(i) = self.layer_idx(*layer) {
+                    self.layers[i].keys = after.keys.clone();
+                    self.layers[i].pivot = after.pivot;
+                }
+            }
+            Action::Cleared { layers } => {
+                for (uid, _, _) in layers {
                     if let Some(i) = self.layer_idx(*uid) {
-                        self.layers[i].strokes.clear();
+                        let l = &mut self.layers[i];
+                        l.strokes.clear();
+                        l.fills.clear();
+                        l.keys.clear();
+                        l.pivot = None;
                     }
                 }
             }
@@ -764,16 +1098,108 @@ impl App {
     }
 
     fn clear_all(&mut self) {
-        let snapshot: Vec<(u64, Vec<StrokeData>)> = self.layers.iter().map(|l| (l.uid, l.strokes.clone())).collect();
-        if snapshot.iter().all(|(_, s)| s.is_empty()) {
+        if self.layers.iter().all(|l| l.is_empty() && l.keys.is_empty()) {
             return;
         }
+        let snapshot: Vec<(u64, Content, AnimState)> =
+            self.layers.iter().map(|l| (l.uid, l.content(), l.anim_state())).collect();
         for l in &mut self.layers {
             l.strokes.clear();
+            l.fills.clear();
+            l.keys.clear();
+            l.pivot = None;
         }
+        self.sel = None;
+        self.sel_key = None;
         self.file_path = None;
-        self.undo.push(Action::Cleared { strokes: snapshot });
+        self.undo.push(Action::Cleared { layers: snapshot });
         self.redo.clear();
+    }
+
+    /// Guarda en el historial un cambio de lo dibujado (si de verdad cambió algo).
+    fn push_content(&mut self, uid: u64, before: Content) {
+        if let Some(i) = self.layer_idx(uid) {
+            let after = self.layers[i].content();
+            if !before.same(&after) {
+                self.undo.push(Action::Content { layer: uid, before, after });
+                self.redo.clear();
+            }
+        }
+    }
+
+    /// Guarda en el historial un cambio de claves o pivote.
+    fn push_anim(&mut self, uid: u64, before: AnimState) {
+        if let Some(i) = self.layer_idx(uid) {
+            let after = self.layers[i].anim_state();
+            if before != after {
+                self.undo.push(Action::Anim { layer: uid, before, after });
+                self.redo.clear();
+            }
+        }
+    }
+
+    /// Tiempo actual de la línea de tiempo (segundos, 0..duración).
+    fn anim_t(&self) -> f32 {
+        self.timeline.time_at(self.phase)
+    }
+
+    fn any_animated(&self) -> bool {
+        self.layers.iter().any(|l| l.dying.is_none() && l.visible && l.animated())
+    }
+
+    fn canvas_center(&self) -> Pos2 {
+        (self.canvas_size * 0.5).to_pos2()
+    }
+
+    /// Transformación de la capa `i` (de sus coordenadas al lienzo) ahora mismo.
+    fn layer_m(&self, i: usize) -> geom::Affine {
+        self.layers[i].matrix(self.anim_t(), self.canvas_center())
+    }
+
+    fn set_tool(&mut self, tool: Tool) {
+        if self.tool != tool {
+            self.sel = None;
+            self.lasso.clear();
+        }
+        self.tool = tool;
+        self.ref_moving = false;
+        if tool == Tool::Pose {
+            self.timeline_open = true;
+        }
+    }
+
+    /// Guarda las preferencias (tema, ventana, pincel…) un momento después de cambiar.
+    fn persist_settings(&mut self, ctx: &egui::Context, now: f64) {
+        let (outer, inner, maxi, mon) =
+            ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().maximized, i.viewport().monitor_size));
+        // en Windows a veces dice "maximizada" sin estarlo: solo se cree si de verdad llena la pantalla
+        let maxi = match (maxi, outer, mon) {
+            (Some(true), Some(o), Some(m)) => Some(o.width() >= m.x - 4.0 && o.height() >= m.y - 80.0),
+            _ => Some(false),
+        };
+        let mut cur = settings::Settings {
+            dark: self.dark,
+            width: self.width,
+            eraser: self.eraser,
+            stabilizer: self.stabilizer,
+            onion: self.onion,
+            window: self.saved_settings.window,
+            maximized: maxi.unwrap_or(false),
+            install_asked: self.saved_settings.install_asked,
+        };
+        if let (Some(o), Some(i), false) = (outer, inner, cur.maximized) {
+            cur.window = Some([o.min.x, o.min.y, i.width(), i.height()]);
+        }
+        if cur != self.saved_settings {
+            let at = *self.settings_changed.get_or_insert(now);
+            if now - at > 0.8 {
+                settings::save(&cur);
+                self.saved_settings = cur;
+                self.settings_changed = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(900));
+            }
+        }
     }
 
     fn animate_view(&mut self, to_zoom: f32, to_pan: Vec2, now: f64) {
@@ -783,7 +1209,7 @@ impl App {
 
 // ---------------------------------------------------------------- temblor
 
-fn hash(mut x: u32) -> u32 {
+pub fn hash(mut x: u32) -> u32 {
     x ^= x >> 16;
     x = x.wrapping_mul(0x7feb_352d);
     x ^= x >> 15;
@@ -798,30 +1224,44 @@ fn rnd(seed: u32, variant: u32, k: u32, axis: u32) -> f32 {
 }
 
 /// Desplaza los puntos con ruido suave a lo largo del trazo (determinista → bucle perfecto).
-fn wiggle_points(s: &StrokeData, variant: usize, amount: f32) -> Vec<Pos2> {
+pub fn wiggle_points(s: &StrokeData, variant: usize, amount: f32) -> Vec<Pos2> {
     if amount <= 0.0 {
         return s.points.clone();
     }
     const SPACING: f32 = 14.0;
     let v = variant as u32;
     let mut out = Vec::with_capacity(s.points.len());
+    // trazos cerrados (círculos, rectángulos…): el ruido da la vuelta completa y empalma
+    let n = s.points.len();
+    let closed = n > 3 && (s.points[0] - s.points[n - 1]).length() < 0.01;
+    let (spacing, wrap) = if closed {
+        let total: f32 = s.points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        let k = (total / SPACING).round().max(3.0);
+        (total / k, k as u32)
+    } else {
+        (SPACING, u32::MAX)
+    };
     let mut dist = 0.0;
     for (i, p) in s.points.iter().enumerate() {
         if i > 0 {
             dist += (*p - s.points[i - 1]).length();
         }
-        let t = dist / SPACING;
+        let t = dist / spacing;
         let k = t.floor() as u32;
         let f = t.fract();
         let f = f * f * (3.0 - 2.0 * f);
-        let dx = rnd(s.seed, v, k, 0) * (1.0 - f) + rnd(s.seed, v, k + 1, 0) * f;
-        let dy = rnd(s.seed, v, k, 1) * (1.0 - f) + rnd(s.seed, v, k + 1, 1) * f;
+        let (k0, k1) = if closed { (k % wrap, (k + 1) % wrap) } else { (k, k + 1) };
+        let dx = rnd(s.seed, v, k0, 0) * (1.0 - f) + rnd(s.seed, v, k1, 0) * f;
+        let dy = rnd(s.seed, v, k0, 1) * (1.0 - f) + rnd(s.seed, v, k1, 1) * f;
         out.push(*p + vec2(dx, dy) * amount);
+    }
+    if closed {
+        out[n - 1] = out[0];
     }
     out
 }
 
-fn paint_stroke(painter: &egui::Painter, pts: &[Pos2], width: f32, color: Color32) {
+pub fn paint_stroke(painter: &egui::Painter, pts: &[Pos2], width: f32, color: Color32) {
     if pts.is_empty() {
         return;
     }
@@ -849,7 +1289,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (p - (a + ab * t)).length()
 }
 
-fn stroke_hit(s: &StrokeData, p: Pos2, radius: f32) -> bool {
+pub fn stroke_hit(s: &StrokeData, p: Pos2, radius: f32) -> bool {
     let r = radius + s.width * 0.5;
     if s.points.len() == 1 {
         return (s.points[0] - p).length() <= r;
@@ -863,6 +1303,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
+        self.now = now;
         let start = *self.start.get_or_insert(now);
 
         // tema animado (claro ↔ oscuro en .45 s)
@@ -875,6 +1316,8 @@ impl eframe::App for App {
 
         // atajos (no mientras se escribe un nombre)
         let mut file_cmd = None;
+        let mut tool_cmd = None;
+        let mut key_cmd: Option<&str> = None;
         if !ctx.egui_wants_keyboard_input() && self.rename.is_none() {
             ctx.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S) {
@@ -892,17 +1335,63 @@ impl eframe::App for App {
                 if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y) {
                     self.do_redo();
                 }
-                for (k, tool) in [(egui::Key::B, Tool::Brush), (egui::Key::E, Tool::Eraser), (egui::Key::H, Tool::Hand)] {
+                for (k, tool) in TOOL_KEYS {
                     if i.consume_key(egui::Modifiers::NONE, k) {
-                        self.tool = tool;
-                        self.ref_moving = false;
+                        tool_cmd = Some(tool);
                     }
                 }
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
                     self.playing = !self.playing;
                 }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::T) {
+                    self.talking = !self.talking;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::K) {
+                    key_cmd = Some("add");
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace) {
+                    key_cmd = Some("delete");
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                    key_cmd = Some("prev");
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                    key_cmd = Some("next");
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                    key_cmd = Some("home");
+                }
+                if self.sel.is_some() && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    self.sel = None;
+                }
             });
         }
+        if let Some(tool) = tool_cmd {
+            self.set_tool(tool);
+        }
+        match key_cmd {
+            Some("delete") => {
+                if !self.delete_selection() {
+                    self.delete_key();
+                }
+            }
+            Some("add") => self.add_key_here(),
+            Some("prev") => self.step_time(-1.0),
+            Some("next") => self.step_time(1.0),
+            Some("home") => {
+                self.playing = false;
+                self.phase = 0.0;
+            }
+            _ => {}
+        }
+
+        // reloj de la animación: avanza solo mientras se reproduce y hay capas animadas
+        if self.playing && self.any_animated() {
+            let dt = ctx.input(|i| i.stable_dt).min(0.1);
+            self.phase = (self.phase + dt).rem_euclid(self.timeline.cycle().max(1e-3));
+            ctx.request_repaint();
+        }
+        self.persist_settings(&ctx, now);
 
         // entrada escalonada: primero llega el contenedor, después el resto
         let intro = |delay: f32| since(&ctx, start, delay, 0.7, Curve::Content);
@@ -930,6 +1419,8 @@ impl eframe::App for App {
         self.poll_export(now);
         self.export_popover(&ctx, &t, now);
         self.update_notice(&ctx, &t, now);
+        self.install_notice(&ctx, &t, now);
+        self.shape_picker(&ctx, &t);
         self.flyout_panel(&ctx, &t, now);
         self.ref_focus(&ctx, &t);
         self.rename_modal(&ctx, &t);
@@ -1009,7 +1500,110 @@ impl App {
     }
 }
 
+/// Tarjeta «Instálalo en tu PC».
+#[derive(Clone, PartialEq)]
+enum InstallCard {
+    Hidden,
+    /// desde cuándo se ve (se fija al primer frame)
+    Ask(Option<f64>),
+    Working(f64),
+    Done(f64, String),
+}
+
 impl App {
+    fn install_notice(&mut self, ctx: &egui::Context, t: &Tok, now: f64) {
+        if let Some(rx) = &self.install_job {
+            if let Ok(res) = rx.try_recv() {
+                self.install_job = None;
+                let since_t = match self.install_card { InstallCard::Working(s) => s, _ => now };
+                let msg = match res {
+                    Ok(()) => "Listo: ya está en tu escritorio y en el menú Inicio".to_string(),
+                    Err(e) => e,
+                };
+                self.install_card = InstallCard::Done(since_t, msg);
+                let _ = now;
+                self.install_done_at = Some(now);
+            }
+        }
+        if let InstallCard::Ask(None) = self.install_card {
+            self.install_card = InstallCard::Ask(Some(now + 1.2));
+        }
+        let (since_t, text, sub, buttons) = match &self.install_card {
+            InstallCard::Hidden => (None, String::new(), "", 0),
+            InstallCard::Ask(s) => (*s, "Instálalo en tu PC".to_string(), "Así lo abres desde el escritorio o buscándolo en Inicio", 2),
+            InstallCard::Working(s) => (Some(*s), "Instalando…".to_string(), "Un momento", 0),
+            InstallCard::Done(s, m) => (Some(*s), m.clone(), "", 1),
+        };
+        let open = since_t.is_some();
+        // se va sola un rato después de terminar
+        if let Some(d) = self.install_done_at {
+            if now - d > 5.0 {
+                self.install_card = InstallCard::Hidden;
+                self.install_done_at = None;
+            }
+        }
+        let k_open = anim_bool(ctx, Id::unique("inst-open"), open && since_t.is_some_and(|s| now >= s), (0.7, Curve::Panel), (0.3, Curve::EaseIn));
+        if since_t.is_some_and(|s| now < s) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(since_t.unwrap() - now));
+        }
+        if k_open <= 0.005 {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let y = if self.update_shown.is_some() { 150.0 } else { 92.0 };
+        egui::Area::new(Id::unique("install-notice"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(pos2(screen.center().x, y - 30.0 * (1.0 - k_open)))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(k_open.clamp(0.0, 1.0));
+                tray_frame(t, 28, egui::Margin { left: 14, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(44.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ir, _) = ui.allocate_exact_size(vec2(36.0, 44.0), Sense::hover());
+                        ui.painter().circle_filled(ir.center(), 18.0, t.fill);
+                        icon(ui.painter(), Icon::Download, ir.center(), 18.0, t.ink);
+                        let w = ui.painter().layout_no_wrap(text.clone(), medium(13.5), t.ink).size().x
+                            .max(ui.painter().layout_no_wrap(sub.to_string(), regular(12.0), t.mut_).size().x);
+                        let (r, _) = ui.allocate_exact_size(vec2(w.max(200.0) + 8.0, 44.0), Sense::hover());
+                        let ty = if sub.is_empty() { r.center().y } else { r.center().y - 8.0 };
+                        paint_swap(ui, ui.painter(), Id::unique("inst-t"), &text, pos2(r.left() + 4.0, ty), Align2::LEFT_CENTER, medium(13.5), t.ink);
+                        if !sub.is_empty() {
+                            paint_swap(ui, ui.painter(), Id::unique("inst-s"), sub, pos2(r.left() + 4.0, r.center().y + 10.0), Align2::LEFT_CENTER, regular(12.0), t.mut_);
+                        }
+                        if buttons == 2 {
+                            if pill(ui, t, Id::unique("inst-no"), None, "Ahora no", Kind::Ghost, true).clicked() {
+                                self.install_card = InstallCard::Hidden;
+                                self.mark_install_asked();
+                            }
+                            if pill(ui, t, Id::unique("inst-yes"), Some(Icon::Download), "Instalar", Kind::Primary, true).clicked() {
+                                self.install_card = InstallCard::Working(now);
+                                self.mark_install_asked();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                let c = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(install::install());
+                                    c.request_repaint();
+                                });
+                                self.install_job = Some(rx);
+                            }
+                        } else if buttons == 1 && pill(ui, t, Id::unique("inst-ok"), None, "Cerrar", Kind::Soft, true).clicked() {
+                            self.install_card = InstallCard::Hidden;
+                            self.install_done_at = None;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn mark_install_asked(&mut self) {
+        let mut s = settings::load();
+        s.install_asked = true;
+        settings::save(&s);
+        self.saved_settings.install_asked = true;
+    }
+
     /// "Tienes cambios sin guardar": baja con rebote cuando se intenta cerrar.
     fn close_notice(&mut self, ctx: &egui::Context, t: &Tok, now: f64) {
         let open = self.closing.is_some();
@@ -1241,7 +1835,7 @@ impl App {
                     |ui| {
                         let l = if self.exporter.busy { "Exportando…" } else { self.label_for("export", "Exportar", now) };
                         let r = pill(ui, t, Id::unique("b-export"), Some(Icon::Download), l, Kind::Primary, true)
-                            .on_hover_text("Secuencia PNG, tira, GIF o APNG");
+                            .on_hover_text("Secuencia PNG, tira, GIF, APNG o MP4");
                         self.export_btn = r.rect;
                         if r.clicked() {
                             self.export_open = !self.export_open;
@@ -1250,6 +1844,40 @@ impl App {
                         theme_switch(ui, t, Id::unique("theme-switch"), &mut self.dark).on_hover_text("Claro / oscuro");
                     },
                 );
+            });
+    }
+
+    /// Al elegir Formas, sale a la derecha del botón una bandejita con línea / rectángulo / círculo.
+    fn shape_picker(&mut self, ctx: &egui::Context, t: &Tok) {
+        let open = self.tool == Tool::Shape;
+        let k = anim_bool(ctx, Id::unique("shape-pick"), open, (0.5, Curve::Bounce), (0.2, Curve::EaseIn));
+        if k <= 0.01 || self.shape_btn == Rect::NOTHING {
+            return;
+        }
+        let pos = pos2(self.shape_btn.right() + 22.0 - 10.0 * (1.0 - k), self.shape_btn.center().y);
+        egui::Area::new(Id::unique("shape-pick-area"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_CENTER)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(k.clamp(0.0, 1.0));
+                tray_frame(t, 26, egui::Margin::same(6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let sel = tools::ShapeKind::ALL.iter().position(|s| s.0 == self.shape).unwrap_or(0) as f32;
+                        let x = anim(ctx, Id::unique("shape-ind"), sel, 0.45, Curve::BounceSoft);
+                        let top = ui.cursor().min;
+                        ui.painter().rect_filled(Rect::from_min_size(pos2(top.x + x * 44.0, top.y), vec2(40.0, 40.0)), 20.0, t.ink);
+                        for (i, (kind, ic, tip)) in tools::ShapeKind::ALL.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+                            let close = (1.0 - (x - i as f32).abs()).clamp(0.0, 1.0);
+                            icon(ui.painter(), *ic, r.center(), 19.0, t.ink.lerp_to_gamma(t.tray, close));
+                            if resp.on_hover_text(*tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.shape = *kind;
+                            }
+                        }
+                    });
+                });
             });
     }
 
@@ -1265,10 +1893,15 @@ impl App {
                     ui.set_width(52.0);
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let ctx = ui.ctx().clone();
+                    let shape_ic = tools::ShapeKind::ALL.iter().find(|s| s.0 == self.shape).map_or(Icon::Ellipse, |s| s.1);
                     let tools = [
-                        (Tool::Brush, Icon::Pencil, "Pincel · B"),
-                        (Tool::Eraser, Icon::Eraser, "Borrador · E"),
-                        (Tool::Hand, Icon::Move, "Mover · H"),
+                        (Tool::Brush, Icon::Pencil, "Pincel · B\nShift = línea recta · Ctrl + rueda = grosor\nAlt + clic = tomar color"),
+                        (Tool::Eraser, Icon::Eraser, "Borrador · E\nCtrl + rueda = tamaño"),
+                        (Tool::Shape, shape_ic, "Formas · U\nlínea, rectángulo o círculo"),
+                        (Tool::Fill, Icon::Bucket, "Relleno · G\nclic dentro de un área cerrada"),
+                        (Tool::Lasso, Icon::Lasso, "Lazo · L\nrodea trazos para moverlos, girarlos o escalarlos"),
+                        (Tool::Pose, Icon::Pose, "Animar · P\nmueve o gira la capa: crea fotogramas clave"),
+                        (Tool::Hand, Icon::Move, "Mover vista · H"),
                     ];
                     let sel = tools.iter().position(|x| x.0 == self.tool).unwrap_or(0) as f32;
                     let y = anim(&ctx, Id::unique("dock-ind"), sel, 0.5, Curve::BounceSoft);
@@ -1294,9 +1927,11 @@ impl App {
                         }
                         let col = t.ink.lerp_to_gamma(t.tray, close);
                         icon(ui.painter(), *ic, r.center(), 22.0 * (1.0 - 0.08 * press), col);
+                        if *tool == Tool::Shape {
+                            self.shape_btn = r;
+                        }
                         if resp.on_hover_text(*tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.tool = *tool;
-                            self.ref_moving = false;
+                            self.set_tool(*tool);
                         }
                     }
                     ui.add_space(6.0);
@@ -1335,10 +1970,14 @@ impl App {
             .filter(|l| l.visible && l.dying.is_none())
             .map(|l| export::LayerSnap {
                 strokes: l.strokes.clone(),
+                fills: l.fills.iter().map(|f| fill::FillData { tex: None, ..f.clone() }).collect(),
                 amount: l.wiggle_amount,
                 fps: l.wiggle_fps,
                 variants: l.variants(),
                 opacity: l.opacity,
+                keys: l.keys.clone(),
+                pivot: l.pivot_or(self.canvas_center()),
+                talk: l.talk,
             })
             .collect();
         export::Job {
@@ -1349,6 +1988,9 @@ impl App {
             crop: self.export_crop,
             canvas: self.canvas_size,
             video_secs: self.export_secs,
+            anim: self.any_animated().then_some(self.timeline),
+            states: self.export_states,
+            talking: self.talking,
         }
     }
 
@@ -1411,10 +2053,11 @@ impl App {
 
     fn export_body(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64) {
         let job = self.export_job();
-        let has_ink = job.layers.iter().any(|l| !l.strokes.is_empty());
-        let (fps, frames) = export::timing(&job.layers);
+        let has_ink = job.layers.iter().any(|l| !l.strokes.is_empty() || !l.fills.is_empty());
+        let (fps, frames) = export::timing(&job.layers, job.anim);
         let help = if has_ink {
-            format!("{frames} frames · {fps} fps · bucle perfecto")
+            let secs = format!("{:.1}", frames as f32 / fps.max(1) as f32).replace('.', ",");
+            format!("{frames} frames · {fps} fps · {secs} s · bucle perfecto")
         } else {
             "Dibuja algo primero".to_owned()
         };
@@ -1465,6 +2108,17 @@ impl App {
         switch_row(ui, t, Id::unique("exp-tr"), "Sin fondo", "Transparente (si no, blanco)", &mut self.export_transparent);
         ui.add_space(6.0);
         switch_row(ui, t, Id::unique("exp-crop"), "Recortar al dibujo", "Quita el espacio vacío alrededor", &mut self.export_crop);
+        // PNGTuber: solo si hay capas de boca
+        let ctx_s = ui.ctx().clone();
+        let st_k = anim_bool(&ctx_s, Id::unique("exp-states"), job.has_states(), (0.45, Curve::Content), (0.2, Curve::EaseIn));
+        grow(ui, Id::unique("exp-states-grow"), |ui| {
+            if st_k <= 0.01 {
+                return;
+            }
+            ui.multiply_opacity(st_k.clamp(0.0, 1.0));
+            ui.add_space(6.0);
+            switch_row(ui, t, Id::unique("exp-st"), "Callado y hablando", "Dos archivos para PNGTuber Plus", &mut self.export_states);
+        });
         ui.add_space(14.0);
 
         let busy = self.exporter.busy;
@@ -1549,8 +2203,14 @@ impl App {
                 // ajustar al abrir (y con el botón): anima zoom y posición
                 self.canvas_area = area;
                 let cs = self.canvas_size;
-                let fit_zoom = ((area.width() - 80.0) / cs.x).min((area.height() - 140.0) / cs.y).clamp(0.05, 6.0);
-                let fit_pan = vec2(0.0, -30.0);
+                // con la línea de tiempo abierta el papel se acomoda arriba de ella
+                let extra = if self.timeline_open { self.timeline_height() + 10.0 } else { 0.0 };
+                let fit_zoom = ((area.width() - 80.0) / cs.x).min((area.height() - 140.0 - extra) / cs.y).clamp(0.05, 6.0);
+                let fit_pan = vec2(0.0, -30.0 - extra * 0.5);
+                if self.timeline_open != self.tl_was_open {
+                    self.tl_was_open = self.timeline_open;
+                    self.refit = true;
+                }
                 if self.fit_pending {
                     self.zoom = fit_zoom;
                     self.pan = fit_pan;
@@ -1570,7 +2230,26 @@ impl App {
 
                 // zoom con rueda hacia el cursor (moviendo la referencia, la rueda cambia su tamaño)
                 let moving_ref = self.ref_moving && self.live_refs() > 0;
-                if resp.hovered() && moving_ref {
+                let ctrl = ui.input(|i| i.modifiers.command);
+                if resp.hovered() && ctrl && !moving_ref {
+                    // Ctrl + rueda: tamaño del pincel (o del borrador)
+                    let zd = ui.input(|i| i.zoom_delta());
+                    let wheel: f32 = ui.input(|i| {
+                        i.raw
+                            .events
+                            .iter()
+                            .filter_map(|e| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None })
+                            .sum()
+                    });
+                    let f: f32 = if zd != 1.0 { zd } else if wheel != 0.0 { (1.0 + wheel.signum() * 0.1).clamp(0.8, 1.25) } else { 1.0 };
+                    if f != 1.0 {
+                        if self.tool == Tool::Eraser {
+                            self.eraser = (self.eraser * f).clamp(4.0, 80.0);
+                        } else {
+                            self.width = (self.width * f).clamp(1.0, 60.0);
+                        }
+                    }
+                } else if resp.hovered() && moving_ref {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll != 0.0 {
                         self.ref_scale = (self.ref_scale * (1.0 + scroll * 0.0015)).clamp(0.2, 3.0);
@@ -1624,6 +2303,7 @@ impl App {
                 painter.rect_stroke(paper, 10.0, Stroke::new(1.0, t.rule), egui::StrokeKind::Outside);
 
                 // entrada del ratón (mover la referencia va primero: manda sobre la mano)
+                let view = tools::View { min: doc.min, zoom };
                 let middle = resp.dragged_by(egui::PointerButton::Middle);
                 if self.closing.is_some() || self.rename.is_some() {
                     // con un aviso o ventanita abierta no se dibuja
@@ -1634,57 +2314,11 @@ impl App {
                 } else if (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary)) || middle {
                     self.view_anim = None;
                     self.pan += resp.drag_delta();
-                } else if let Some(mp) = resp.interact_pointer_pos() {
-                    let dp = to_doc(mp);
-                    match self.tool {
-                        Tool::Brush => {
-                            if resp.drag_started_by(egui::PointerButton::Primary)
-                                || (resp.clicked_by(egui::PointerButton::Primary) && self.current.is_none())
-                            {
-                                let origin = ui.input(|i| i.pointer.press_origin()).map(to_doc).unwrap_or(dp);
-                                let mut points = vec![origin];
-                                if (dp - origin).length() > 0.5 {
-                                    points.push(dp);
-                                }
-                                self.current =
-                                    Some(StrokeData { points, color: self.color, width: self.width, seed: hash(self.next_seed) });
-                                self.next_seed += 1;
-                            } else if let Some(cur) = &mut self.current {
-                                if (*cur.points.last().unwrap() - dp).length() > 1.5 / self.zoom.max(0.5) {
-                                    cur.points.push(dp);
-                                }
-                            }
-                        }
-                        Tool::Eraser => {
-                            if resp.is_pointer_button_down_on() {
-                                let radius = 12.0 / self.zoom;
-                                let layer = &mut self.layers[self.active];
-                                let mut i = 0;
-                                while i < layer.strokes.len() {
-                                    if stroke_hit(&layer.strokes[i], dp, radius) {
-                                        let s = layer.strokes.remove(i);
-                                        self.erasing.push((i, s));
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                            }
-                        }
-                        Tool::Hand => {}
-                    }
+                } else {
+                    self.canvas_input(ui, &resp, view, now);
                 }
-                if !ui.input(|i| i.pointer.primary_down()) {
-                    if let Some(s) = self.current.take() {
-                        self.layers[self.active].strokes.push(s.clone());
-                        self.undo.push(Action::Added { layer: self.layers[self.active].uid, stroke: s });
-                        self.redo.clear();
-                    }
-                    if !self.erasing.is_empty() {
-                        let strokes = std::mem::take(&mut self.erasing);
-                        self.undo.push(Action::Erased { layer: self.layers[self.active].uid, strokes });
-                        self.redo.clear();
-                    }
-                }
+                self.finish_input(&ctx);
+                let _ = to_doc;
 
                 let doc_painter = painter.with_clip_rect(paper.intersect(area));
 
@@ -1727,13 +2361,23 @@ impl App {
                     painter.rect_stroke(sr.expand(1.5), 5.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.7 * mv)), egui::StrokeKind::Outside);
                 }
 
-                // capas (la visibilidad y la opacidad se animan)
+                // texturas de los rellenos (se crean una vez)
+                for l in &mut self.layers {
+                    for f in &mut l.fills {
+                        let uid = Arc::as_ptr(&f.mask) as u64;
+                        f.texture(&ctx, uid);
+                    }
+                }
+                // capas (la visibilidad y la opacidad se animan; cada una con su pose)
+                let anim_now = self.anim_t();
+                let center_doc = self.canvas_center();
+                let onion = self.onion && !self.playing;
                 for (li, layer) in self.layers.iter().enumerate() {
                     let id = Id::unique(("layer", layer.uid));
                     let vis = anim_bool(
                         &ctx,
                         id.with("cv"),
-                        layer.visible && layer.dying.is_none(),
+                        layer.visible && layer.dying.is_none() && layer.talk.shows(self.talking),
                         (0.35, Curve::Ease),
                         (0.3, Curve::Ease),
                     );
@@ -1743,24 +2387,45 @@ impl App {
                     let n = layer.variants();
                     let variant = if self.playing { (now * layer.wiggle_fps as f64) as usize % n } else { 0 };
                     let op = anim(&ctx, id.with("op"), layer.opacity, 0.3, Curve::Ease);
-                    let draw = |s: &StrokeData| {
-                        let pts: Vec<Pos2> =
-                            wiggle_points(s, variant, layer.wiggle_amount).into_iter().map(to_screen).collect();
-                        paint_stroke(&doc_painter, &pts, s.width * zoom, s.color.gamma_multiply(op * vis));
+                    let paint_with = |m: geom::Affine, alpha: f32, variant: usize, amount: f32, with_current: bool| {
+                        let k = m.scale_factor();
+                        for f in &layer.fills {
+                            if let Some(tex) = &f.tex {
+                                let corners = f.corners().map(|p| view.s(m.apply(p)));
+                                fill::paint(&doc_painter, tex.id(), corners, f.color.gamma_multiply(alpha));
+                            }
+                        }
+                        let draw = |s: &StrokeData| {
+                            let pts: Vec<Pos2> = wiggle_points(s, variant, amount).into_iter().map(|p| view.s(m.apply(p))).collect();
+                            paint_stroke(&doc_painter, &pts, s.width * zoom * k, s.color.gamma_multiply(alpha));
+                        };
+                        for s in &layer.strokes {
+                            draw(s);
+                        }
+                        if with_current {
+                            if let Some(cur) = &self.current {
+                                draw(cur);
+                            }
+                        }
                     };
-                    for s in &layer.strokes {
-                        draw(s);
-                    }
-                    if li == self.active {
-                        if let Some(cur) = &self.current {
-                            draw(cur);
+                    // papel cebolla: la pose de la clave anterior y la siguiente, tenues
+                    if onion && layer.animated() {
+                        let pivot = layer.pivot_or(center_doc);
+                        let prev = layer.keys.iter().rev().find(|k| k.t < anim_now - keys::SAME_KEY);
+                        let next = layer.keys.iter().find(|k| k.t > anim_now + keys::SAME_KEY);
+                        let ok = anim_bool(&ctx, id.with("onion"), true, (0.4, Curve::Ease), (0.3, Curve::Ease));
+                        for (k, a) in [(prev, 0.22), (next, 0.12)] {
+                            if let Some(k) = k {
+                                paint_with(k.pose.matrix(pivot), a * op * vis * ok, 0, 0.0, false);
+                            }
                         }
                     }
+                    let m = layer.matrix(anim_now, center_doc);
+                    paint_with(m, op * vis, variant, layer.wiggle_amount, li == self.active);
                 }
 
                 // pista cuando está vacío (se desvanece al empezar)
-                let empty =
-                    self.layers.iter().all(|l| l.strokes.is_empty()) && self.current.is_none() && self.live_refs() == 0;
+                let empty = self.layers.iter().all(|l| l.is_empty()) && self.current.is_none() && self.live_refs() == 0;
                 let ha = anim_bool(&ctx, Id::unique("hint"), empty, (0.5, Curve::Content), (0.25, Curve::EaseIn)) * intro;
                 if ha > 0.01 {
                     let c = doc.center() + vec2(0.0, 8.0 * (1.0 - ha));
@@ -1794,31 +2459,16 @@ impl App {
                     );
                 }
 
+                // asas, lazo, cuentagotas y avisos
+                self.canvas_overlay(ui, &painter, &resp, view, t, now);
+
                 // cursor
                 if moving_ref {
                     if resp.hovered() {
                         ctx.set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                     }
-                } else if let Some(hp) = resp.hover_pos() {
-                    match self.tool {
-                        Tool::Brush => {
-                            // solo la bolita del tamaño del pincel (sin la cruz del sistema)
-                            let r = (self.width * self.zoom * 0.5).max(2.5);
-                            painter.circle_stroke(hp, r + 1.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.85)));
-                            painter.circle_stroke(hp, r, Stroke::new(1.2, INK_FIXED.gamma_multiply(0.75)));
-                            ctx.set_cursor_icon(egui::CursorIcon::None);
-                        }
-                        Tool::Eraser => {
-                            painter.circle_filled(hp, 12.0, INK_FIXED.gamma_multiply(0.06));
-                            painter.circle_stroke(hp, 12.0, Stroke::new(1.5, INK_FIXED.gamma_multiply(0.8)));
-                            ctx.set_cursor_icon(egui::CursorIcon::None);
-                        }
-                        Tool::Hand => ctx.set_cursor_icon(if resp.dragged() {
-                            egui::CursorIcon::Grabbing
-                        } else {
-                            egui::CursorIcon::Grab
-                        }),
-                    }
+                } else {
+                    self.canvas_cursor(ui, &painter, &resp, view);
                 }
 
                 // barra inferior flotante: sube desde abajo con rebote al abrir
@@ -1830,14 +2480,20 @@ impl App {
                     .fixed_pos(bottom)
                     .show(&ctx, |ui| {
                         ui.multiply_opacity(bar_in.clamp(0.0, 1.0));
-                        self.bottom_bar(ui, t, now, fit_zoom, fit_pan);
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let w = (area.width() - 40.0).min(940.0);
+                            self.timeline_card(ui, t, w);
+                            self.bottom_bar(ui, t, now, fit_zoom, fit_pan);
+                        });
                     });
             });
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui, t: &Tok, now: f64, fit_zoom: f32, fit_pan: Vec2) {
         tray_frame(t, 30, egui::Margin::symmetric(8, 8)).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(44.0);
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let ctx = ui.ctx().clone();
 
@@ -1897,6 +2553,32 @@ impl App {
                 let info = format!("{n} frames · {:.0} fps", layer.wiggle_fps);
                 let (ir, _) = ui.allocate_exact_size(vec2(112.0, 44.0), Sense::hover());
                 paint_swap(ui, ui.painter(), Id::unique("fr-info"), &info, ir.left_center(), Align2::LEFT_CENTER, regular(13.0), t.mut_);
+
+                vdivider(ui, t, 44.0);
+                // línea de tiempo (animación por claves)
+                let kind = if self.timeline_open { Kind::Primary } else { Kind::Ghost };
+                if pill(ui, t, Id::unique("b-anim"), Some(Icon::Clock), "Animación", kind, true)
+                    .on_hover_text(if self.timeline_open { "Ocultar la línea de tiempo" } else { "Mostrar la línea de tiempo para animar con fotogramas clave" })
+                    .clicked()
+                {
+                    self.timeline_open = !self.timeline_open;
+                }
+                // vista previa PNGTuber (solo si alguna capa es de boca)
+                let has_talk = self.layers.iter().any(|l| l.dying.is_none() && l.talk != Talk::Always);
+                let tk = anim_bool(&ctx, Id::unique("b-talk-in"), has_talk, (0.45, Curve::Bounce), (0.25, Curve::EaseIn));
+                if tk > 0.01 {
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(tk.clamp(0.0, 1.0));
+                        let kind = if self.talking { Kind::Primary } else { Kind::Ghost };
+                        let l = if self.talking { "Hablando" } else { "Callado" };
+                        if pill(ui, t, Id::unique("b-talk"), Some(Icon::Mouth), l, kind, has_talk)
+                            .on_hover_text("Vista previa PNGTuber · T")
+                            .clicked()
+                        {
+                            self.talking = !self.talking;
+                        }
+                    });
+                }
 
                 vdivider(ui, t, 44.0);
 

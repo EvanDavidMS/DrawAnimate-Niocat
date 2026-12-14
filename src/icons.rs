@@ -30,6 +30,21 @@ pub enum Icon {
     Palette,
     Wave,
     Frame,
+    Line,
+    Rect,
+    Ellipse,
+    Bucket,
+    Lasso,
+    Pose,
+    Dropper,
+    Rotate,
+    Key,
+    Onion,
+    Clock,
+    Mouth,
+    Prev,
+    Next,
+    ChevronDown,
 }
 
 fn arc(cx: f32, cy: f32, r: f32, a0: f32, a1: f32, n: usize) -> Vec<(f32, f32)> {
@@ -220,6 +235,82 @@ pub fn icon(p: &Painter, ic: Icon, c: Pos2, size: f32, col: Color32) {
             p.rect_stroke(r, 3.0 * s, st, egui::StrokeKind::Middle);
             p.circle_stroke(pt(8.5, 9.5), 1.8 * s, st);
             line(&[(21.0, 15.5), (16.0, 10.5), (5.0, 20.0)]);
+        }
+        Icon::Line => line(&[(5.0, 19.0), (19.0, 5.0)]),
+        Icon::Rect => {
+            let r = egui::Rect::from_min_max(pt(4.5, 6.0), pt(19.5, 18.0));
+            p.rect_stroke(r, 2.0 * s, st, egui::StrokeKind::Middle);
+        }
+        Icon::Ellipse => {
+            p.circle_stroke(pt(12.0, 12.0), 7.5 * s, st);
+        }
+        Icon::Bucket => {
+            // cubo inclinado con una gota
+            closed(&[(5.0, 11.0), (11.5, 4.5), (18.0, 11.0), (11.5, 17.5)]);
+            line(&[(5.0, 11.0), (18.0, 11.0)]);
+            line(&[(8.0, 6.5), (6.0, 4.5)]);
+            fill(&[(19.0, 14.0), (20.6, 17.0), (19.0, 18.6), (17.4, 17.0)]);
+        }
+        Icon::Lasso => {
+            let mut v = arc(12.0, 9.5, 8.0, 160.0, 520.0, 34);
+            v.truncate(v.len() - 3);
+            line(&v);
+            line(&[(6.0, 14.5), (7.5, 18.0), (6.0, 21.0)]);
+            p.circle_stroke(pt(6.5, 15.0), 1.6 * s, st);
+        }
+        Icon::Pose => {
+            // brazo con articulación: pivote y un hueso girando
+            p.circle_stroke(pt(7.0, 17.0), 2.4 * s, st);
+            line(&[(8.8, 15.4), (17.0, 7.5)]);
+            line(&arc(7.0, 17.0, 7.5, -80.0, -10.0, 10));
+            p.circle_filled(pt(17.5, 7.0), 2.2 * s, col);
+        }
+        Icon::Dropper => {
+            closed(&[(13.5, 7.5), (16.5, 10.5), (8.0, 19.0), (5.0, 19.0), (5.0, 16.0)]);
+            fill(&[(14.5, 5.0), (17.0, 3.5), (20.5, 7.0), (19.0, 9.5), (16.0, 12.0), (12.0, 8.0)]);
+        }
+        Icon::Rotate => {
+            let v = arc(12.0, 12.0, 7.5, -60.0, 220.0, 26);
+            line(&v);
+            let (ex, ey) = *v.last().unwrap();
+            line(&[(ex - 3.5, ey - 1.0), (ex, ey), (ex + 0.8, ey - 3.6)]);
+        }
+        Icon::Key => {
+            closed(&[(12.0, 4.0), (20.0, 12.0), (12.0, 20.0), (4.0, 12.0)]);
+        }
+        Icon::Onion => {
+            p.circle_stroke(pt(9.0, 12.0), 6.0 * s, Stroke::new(w, col.gamma_multiply(0.45)));
+            p.circle_stroke(pt(15.0, 12.0), 6.0 * s, st);
+        }
+        Icon::Clock => {
+            // película: rectángulo con un rombo (clave) y una línea de tiempo
+            let r = egui::Rect::from_min_max(pt(3.0, 5.0), pt(21.0, 19.0));
+            p.rect_stroke(r, 3.0 * s, st, egui::StrokeKind::Middle);
+            line(&[(6.5, 15.0), (17.5, 15.0)]);
+            fill(&[(10.0, 7.5), (12.5, 10.0), (10.0, 12.5), (7.5, 10.0)]);
+        }
+        Icon::Mouth => {
+            let top: Vec<(f32, f32)> = (0..=16).map(|i| {
+                let x = 4.0 + 16.0 * i as f32 / 16.0;
+                (x, 11.0 - 2.0 * (std::f32::consts::PI * (x - 4.0) / 16.0).sin())
+            }).collect();
+            let bot: Vec<(f32, f32)> = (0..=16).map(|i| {
+                let x = 20.0 - 16.0 * i as f32 / 16.0;
+                (x, 11.0 + 6.0 * (std::f32::consts::PI * (x - 4.0) / 16.0).sin())
+            }).collect();
+            let mut v = top;
+            v.extend(bot);
+            closed(&v);
+            line(&[(4.0, 11.0), (20.0, 11.0)]);
+        }
+        Icon::Prev => {
+            line(&[(14.5, 6.0), (8.5, 12.0), (14.5, 18.0)]);
+        }
+        Icon::Next => {
+            line(&[(9.5, 6.0), (15.5, 12.0), (9.5, 18.0)]);
+        }
+        Icon::ChevronDown => {
+            line(&[(6.0, 9.5), (12.0, 15.5), (18.0, 9.5)]);
         }
     }
 }

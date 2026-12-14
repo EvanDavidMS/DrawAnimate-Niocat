@@ -1,6 +1,6 @@
 # DrawAnimate-Niocat — HANDOFF
 
-> **Lee esto completo antes de tocar el código.** Última actualización: 2026-12-12.
+> **Lee esto completo antes de tocar el código.** Última actualización: 2026-12-13.
 > Versión publicada: **v0.3.0** (12 dic: MP4 con duración, hasta 12 frames, arreglo de la × de referencias) · repo **público** <https://github.com/EvanDavidMS/DrawAnimate-Niocat>
 > · descarga: <https://github.com/EvanDavidMS/DrawAnimate-Niocat/releases/latest>
 
@@ -109,30 +109,76 @@ de la sección. Estado NO se guarda aún (entrará en el `.dan` de Guardar/Abrir
 el hover de la miniatura, pero al estar encima de la × la miniatura perdía el hover. Ahora la × se registra antes y
 su hover cuenta como hover de la miniatura (`ref_thumbs` en `panels.rs`). Ojo con ese patrón en otros botones.
 
-## Siguiente sesión (ideas de Evan, 12 dic)
-1. **Animar partes del dibujo (lo principal).** Hoy solo existe el temblor. Evan quiere poder, por ejemplo,
-   dibujar un brazo y **rotarlo o moverlo** con movimientos suaves. Propuesta:
-   - Cada capa (o un grupo de trazos seleccionados) tiene una **transformación**: posición, rotación y escala,
-     con un **punto de pivote** que se coloca a mano (el hombro, para un brazo).
-   - **Fotogramas clave** en una línea de tiempo abajo (reemplaza/amplía la barra de frames): pones la pose en
-     el tiempo 0, mueves el cursor de tiempo, rotas el brazo → se crea otra clave; la app interpola entre claves
-     con curvas suaves (ease in/out, rebote — reutilizar `anim::Curve`).
-   - Opción "ida y vuelta" (ping-pong) y bucle, para que quede perfecto en PNGTuber.
-   - El temblor sigue encima de la animación. Exportar tiene que usar la duración de la línea de tiempo
-     (mcm con el bucle del temblor) en vez de solo `export::timing`.
-   - Guardar claves y pivotes en el `.dan` (subir `version` a 2 y leer los de versión 1).
-2. **Ctrl + rueda del ratón = tamaño del pincel** (y del borrador), con el círculo del cursor creciendo suave.
-   La rueda sola sigue siendo zoom.
-3. **Alt + clic = cuentagotas**: toma el color del píxel bajo el cursor — de la imagen de referencia o de los
-   trazos. Mientras se mantiene Alt el cursor cambia a gotero y muestra una muestra del color.
-4. Ideas extra (propuestas por Claude, elegir con Evan):
-   - **Papel cebolla**: ver tenue el frame/pose anterior y siguiente mientras se anima.
-   - **Herramienta de selección** (lazo) para mover/rotar/escalar trazos ya hechos sin tener que redibujarlos.
-   - **Formas rápidas**: línea recta con Shift, círculo/rectángulo.
-   - **Relleno** de áreas cerradas (pendiente desde antes) y estabilizador de trazo (suaviza el pulso del ratón).
-   - **Exportar con audio / sincronizar boca** para PNGTuber (frame "boca abierta" vs "cerrada").
-   - Recordar tema y tamaño de ventana entre sesiones; asociar `.dan` a la app (doble clic).
-Cada cambio publicado → `.\publicar.ps1 0.x.y` y las copias instaladas se actualizan solas.
+## Hecho el 13 dic (versión 0.4.0, publicada el 13 dic)
+Todas las ideas de la lista del 12 dic. Archivos nuevos: `geom.rs`, `keys.rs`, `timeline.rs`, `tools.rs`,
+`fill.rs`, `settings.rs`.
+- **Animación por fotogramas clave** (`keys.rs`, `geom.rs`): cada capa tiene `keys` (tiempo, pose = posición +
+  giro + escala, curva del tramo) y `pivot` (coordenadas de la capa). `Layer::matrix(t)` da la transformación
+  capa → lienzo; **todo lo que se dibuja se guarda en coordenadas de la capa** (el puntero pasa por la inversa),
+  así dibujar sobre una capa girada funciona. Curvas: Lineal / Suave / Frenar / Rebote (`Ease`, usa `anim::Curve`).
+  `set_pose` crea o cambia la clave del instante; la primera lejos de 0 crea también una de reposo en 0.
+- **Herramienta Animar (P)** (`tools.rs`, `pose_input`): arrastrar dentro de la caja = mover, fuera o asa de
+  arriba = girar (Shift = de 15 en 15°), esquinas = escalar, círculo con cruz = **mover el pivote** (se compensa
+  cada clave con `pos += (I − R·S)(viejo − nuevo)`, así la animación no cambia). Muestra el camino del pivote
+  (puntos) y las claves (rombos). Editar pausa la reproducción.
+- **Línea de tiempo** (`timeline.rs`, rehecha el 13 dic tras probarla Evan: la primera versión no se entendía):
+  estilo Flash, **una fila de cuadros por capa** (12 por segundo, `GRID`), fotogramas clave = puntos, entre dos
+  claves una barra con flecha (ahí se mueve sola). Botón grande **«Fotograma clave»** (K) que pasa a «Quitar
+  fotograma clave» si el cabezal está sobre una; al poner una clave se elige Animar. Arriba siempre dice el
+  siguiente paso (`guide()`: «Paso 1: pon un fotograma clave…», «Paso 2: haz clic más adelante…»). Clic en un
+  cuadro = ir ahí y elegir esa capa; doble clic = poner/quitar clave; arrastrar un punto = moverlo de cuadro.
+  Botón ⌄ para ocultarla (y el botón «Animación» de la barra). Duración − / +, Repetir / Ida y vuelta, cebolla,
+  ‹ › cuadro a cuadro, «Movimiento» (curva del tramo que empieza en la clave del cabezal). Más de 5 capas: rueda.
+  Animar redondea el tiempo al cuadro. La barra inferior tiene alto fijo (`set_height(44)`): con
+  `horizontal_centered` crecía al alto del Area y no volvía a encoger al cerrar la línea de tiempo.
+- **Papel cebolla**: en pausa, la pose de la clave anterior (22 %) y la siguiente (12 %).
+- **Ctrl + rueda** = grosor del pincel / tamaño del borrador (`eraser`, radio en pantalla); el círculo del cursor
+  crece suave (`glide`). Ojo: con Ctrl egui convierte la rueda en `zoom_delta()`.
+- **Alt + clic = cuentagotas** (`App::sample`): trazos y rellenos de arriba hacia abajo, luego la referencia
+  (por eso `RefImage` guarda `rgba`), si no, blanco. Con Alt: gotero + muestra (color nuevo arriba, actual abajo).
+- **Shift con el pincel** = línea recta. **Formas (U)**: línea / rectángulo / círculo (bandejita que sale del
+  botón; Shift = 45°, cuadrado, círculo). Los trazos **cerrados** tiemblan con ruido periódico (empalman).
+- **Estabilizador** (panel Pincel): el trazo persigue al puntero (`smooth`), 0 = apagado.
+- **Relleno (G)** (`fill.rs`): rasteriza los trazos visibles (+2 px para cerrar rendijas), relleno por líneas,
+  agranda 2,5 px para quedar debajo de las líneas, recorta. Se guarda como **máscara + afín** (`FillData.xf`,
+  píxel → capa), por eso se mueve/gira/anima con la capa y con el lazo. Textura blanca teñida con el color.
+  En lienzos > 2000 px se calcula a la mitad. El borrador quita un relleno con un clic dentro.
+- **Lazo (L)**: rodea trazos (≥ 50 % de sus puntos dentro) y rellenos (centro dentro) de la capa activa; caja con
+  asas: mover, escalar (esquinas), girar (asa de arriba, Shift = 15°). Supr borra, Esc suelta.
+- **Deshacer**: ahora hay `Action::Content` (antes/después de toda la capa: borrar, rellenar, lazo),
+  `Action::Anim` (claves y pivote) y `Cleared` guarda contenido + animación. `Erased` ya no existe.
+- **PNGTuber** (icono boca en la barra derecha): cada capa es Siempre / Callado / Hablando (`Talk`). T o el botón
+  de la barra inferior cambia la vista previa. Exportar → "Callado y hablando" saca `nombre_callado` y
+  `nombre_hablando` (en Secuencia, dos carpetas). El recorte es el mismo para los dos (mismo tamaño).
+- **Exportar con animación**: fps = múltiplo de la velocidad del temblor ≥ 20; frames = mcm(vuelta de la línea de
+  tiempo, bucle del temblor) si cabe en 720, si no solo la vuelta. Recortar tiene en cuenta todo el recorrido.
+- **`.dan` versión 2**: capas con `fills` (máscara PNG en base64), `keys`, `pivot`, `talk`; `anim` (duración,
+  ida y vuelta). Abre los de versión 1 (prueba `opens_version_1`).
+- **Se recuerda** (`%APPDATA%\DrawAnimate-Niocat\ajustes.json`): tema, grosor, borrador, estabilizador, cebolla,
+  posición/tamaño de la ventana y si estaba maximizada (en Windows `viewport().maximized` a veces miente: solo se
+  cree si llena la pantalla).
+- **`.dan` asociados a la app**: al abrir, si falta, escribe `HKCU\Software\Classes\.dan` →
+  `DrawAnimate.Proyecto` (icono del .exe, abrir con `"exe" "%1"`) y avisa al Explorador. Desde `target\` no lo
+  hace. Soltar un `.dan` en la ventana lo abre.
+- **Instalar en la PC** (`install.rs`): al abrir una copia que no es la instalada sale (una vez) la tarjeta
+  «Instálalo en tu PC» (Instalar / Ahora no → `install_asked` en ajustes). Instalar copia el .exe a
+  `%LOCALAPPDATA%\Programs\DrawAnimate-Niocat\`, crea `DrawAnimate.lnk` en escritorio y menú Inicio
+  (PowerShell + WScript.Shell, sin ventana), lo anota en «Aplicaciones instaladas»
+  (`HKCU\…\Uninstall\DrawAnimate-Niocat`, con versión) y los `.dan` pasan a abrir el instalado.
+  Desinstalar = `DrawAnimate-Niocat.exe --desinstalar` (pregunta con MessageBox; borra accesos, registro,
+  ajustes y la carpeta con un `cmd` que espera a que cierre; ese `cmd` arranca en %TEMP% para poder borrarla).
+  La copia instalada se actualiza sola igual que siempre y al abrir repara el acceso de Inicio.
+  Probado el 13 dic: instalar OK (accesos, registro, .dan); desinstalar OK salvo la carpeta (ya corregido, falta
+  volver a probarlo).
+- Atajos: B pincel, E borrador, U formas, G relleno, L lazo, P animar, H mano, Espacio play, K clave, Supr
+  borrar, ← → cuadro, Inicio, T hablar, Alt+clic color, Ctrl+rueda grosor.
+- 17 pruebas (`cargo test --release`). Probado a mano: formas, relleno, girar con Animar → 2 claves, play,
+  cebolla. **Falta probar a mano** con Evan: lazo (mover/girar/escalar), cuentagotas, Ctrl+rueda, exportar animado.
+
+## Ideas para después
+- Sincronizar boca con el micrófono en vivo (crate `cpal`) para probar como en PNGTuber Plus; parpadeo automático.
+- Copiar/pegar lo seleccionado con el lazo; claves de opacidad; animar la escala en X/Y por separado.
+- Pasar la línea de tiempo también a la exportación de "Secuencia" con nombres por segundo.
 
 **Rendimiento (11 dic):** la app NO repinta a 60 fps fijo: al final de `ui()` pide el siguiente repintado justo
 cuando cambia el frame de temblor de alguna capa visible con trazos (≈0,2 % de un núcleo animando, ~0 vacía).
@@ -183,6 +229,13 @@ Base: `Documents\Proyectos Web\niocat Components\HANDOFF.md` secciones 2 (estilo
 - `src/icons.rs`: iconos vectoriales en cuadrícula de 24 pintados a mano (la fuente no tiene todos los glifos).
 - `src/widgets.rs`: `pill`, `pill_sized`, `round_icon`, `slider`, `segmented`, `theme_switch`, `section`.
 - `src/updater.rs` + `src/bin/firmar.rs`: actualizaciones firmadas.
+- `src/geom.rs` (afín, `Pose`, punto en polígono) · `src/keys.rs` (claves, curvas, `Timeline`) ·
+  `src/timeline.rs` (tarjeta de la línea de tiempo) · `src/tools.rs` (entrada del lienzo por herramienta, asas,
+  cuentagotas, cursores) · `src/fill.rs` (relleno) · `src/settings.rs` (ajustes + asociación `.dan`).
+- `panels.rs` también tiene el panel PNGTuber (`talk_section`) y el estabilizador en Pincel.
+- Probar la interfaz con el ratón desde Claude: OJO, Evan suele tener abierta su copia instalada
+  (`Downloads\DrawAnimate-Niocat.exe`) y Discord; antes de cada clic comprobar que la ventana de enfrente es la
+  de prueba (el 13 dic un clic fuera de la ventana pintó en su copia; se deshizo con Ctrl+Z).
 
 ## Notas técnicas egui 0.38 (cambió la API)
 - `eframe::App` usa `fn ui(&mut self, ui: &mut egui::Ui, frame)` (no `update`).
