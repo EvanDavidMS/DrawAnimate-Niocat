@@ -109,6 +109,16 @@ de la sección. Estado NO se guarda aún (entrará en el `.dan` de Guardar/Abrir
 el hover de la miniatura, pero al estar encima de la × la miniatura perdía el hover. Ahora la × se registra antes y
 su hover cuenta como hover de la miniatura (`ref_thumbs` en `panels.rs`). Ojo con ese patrón en otros botones.
 
+## Siguiente sesión (pendiente tras v0.4.0)
+- Probar la **desinstalación** otra vez (Configuración → Aplicaciones → DrawAnimate → Desinstalar): el 13 dic
+  quitó accesos y registro pero no la carpeta; se corrigió (`current_dir(temp)`) y no se volvió a probar.
+- Probar a mano: lazo (mover/girar/escalar), cuentagotas (Alt+clic), Ctrl+rueda, exportar con animación y
+  callado/hablando.
+- En la PC de Evan el servicio **Windows Search está deshabilitado** (optimización de RAM): por eso no encuentra
+  apps al buscar. No es fallo de la app; se le ofreció reactivarlo, no contestó.
+- Evan pasó `Downloads\DrawAnimate-prueba.exe` (build previa que dice v0.3.0) a amigos; se actualiza sola a 0.4.0.
+- Ideas: ver «Ideas para después».
+
 ## Hecho el 13 dic (versión 0.4.0, publicada el 13 dic)
 Todas las ideas de la lista del 12 dic. Archivos nuevos: `geom.rs`, `keys.rs`, `timeline.rs`, `tools.rs`,
 `fill.rs`, `settings.rs`.
